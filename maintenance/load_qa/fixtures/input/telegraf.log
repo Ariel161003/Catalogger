@@ -1,0 +1,5 @@
+2026-11-22T10:40:18Z D! [aggregators.basicstats] Updated aggregation range
+2026-11-22T10:40:19Z E! [inputs.exec] Error in plugin: exec: exit status 1
+2026-11-22T10:40:20Z I! Starting Telegraf 1.28.1
+  continuation of the start message
+2026-11-22T10:40:21Z W! [outputs.influxdb] Metric buffer overflow; 100 metrics have been dropped

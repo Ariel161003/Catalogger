@@ -1,0 +1,4 @@
+127.0.0.1 - - [15/Nov/2026:00:00:40 +0200] "GET /api/system/info?token=abc123 HTTP/2.0" 200 62 "https://ana/" "Mozilla/5.0"
+10.0.0.5 - prisma [15/Nov/2026:00:00:41 +0200] "POST /api/queues HTTP/1.1" 401 - "-" "curl/8.0"
+10.0.0.6 - - [15/Nov/2026:00:00:42 -0130] "\x16\x03\x01" 400 157
+garbage line that is not an access log

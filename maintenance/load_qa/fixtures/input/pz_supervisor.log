@@ -1,0 +1,4 @@
+2026-11-21 13:16:56,941 [DEBUG] supervisor: process externalizer facilityState running
+2026-11-21 13:16:57,002 [DEBUG] [MainThread] pz.collector: echoed child line
+DEBUG:pz.msgbus:Received message with routing_key: Prpcast.Chunk.decimator_f16DEBUG:pz.mq-source:Internal Queue size:10
+2026-11-21 13:16:58,100 [WARNING] supervisor: restarting decimator_f16 1 time2026-11-21 13:16:58,200 [INFO] [MainThread] pz.decimator: glued on the same line

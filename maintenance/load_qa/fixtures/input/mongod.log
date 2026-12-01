@@ -1,0 +1,4 @@
+{"t":{"$date":"2025-06-26T12:42:06.050+02:00"},"s":"W","c":"-","id":23707,"ctx":"main","msg":"Failed to adjust token privilege for privilege '{toUtf8String_name}'","attr":{"toUtf8String_name":"SeIncreaseWorkingSetPrivilege"}}
+{"t":{"$date":"2026-11-21T08:00:00.000+02:00"},"s":"I","c":"NETWORK","id":22943,"ctx":"listener","msg":"Connection accepted"}
+{"t":{"$date":"2026-11-21T08:00:01.000+02:00"},"s":"D2","c":"STORAGE","id":1,"ctx":"conn5","msg":"debug two"}
+not json at all

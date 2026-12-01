@@ -1,0 +1,15 @@
+=~=~=~=~=~=~=~=~=~=~=~= PuTTY log 2026.11.22 13:20:05 =~=~=~=~=~=~=~=~=~=~=~=
+admin@pele> show log messages | no-more
+Dec 30 23:59:59  pele mgd[100]: UI_COMMIT: previous-year line (Dec in a Nov capture)
+Nov 21 06:00:03  pele phone-home[15838]: PHCD_CULR_EASY_PERFORM_ERR: curl_easy_perform() failed: Couldn't resolve host name
+Nov 21 06:00:05  pele last message repeated 11 times
+---(more 45%)---Nov 21 07:00:00  pele chassisd[2000]: CHASSISD_SNMP_TRAP6: SNMP trap generated: Power Supply failed (jnxContentsDescr Power Supply 0)
+Nov  5 12:47:39  pele rpd[1700]: RPD_RT_TIME_AVRGD_WM_NOTICE: routing table watermark
+Nov 21 08:00:00  pele kernel: plain kernel line without pid
+Nov 21 08:00:01  pele dcd[300]: DCD_LINK_WARN_STATE: link warning
+admin@pele> show system uptime | no-more
+Current time: 2026-11-22 21:48:00 UTC
+System booted: 2026-09-14 07:12:31 UTC (9w6d 14:35 ago)
+admin@pele> show chassis routing-engine | no-more
+    Start time                     2026-09-14 07:11:58 UTC
+    Last reboot reason             0x1:power cycle/failure

@@ -1,0 +1,9 @@
+2026-11-22 00:00:02,358 [DEBUG] [MainThread] pz.collector: stream started
+2026-11-22 00:00:03,001 [WARNING] [Thread-3] pz_core_libs.mq_source: Waiting for PrpMessage: Timeout received, waited for 10 seconds.
+2026-11-22 00:00:04,120 [ERROR] [MainThread] pz.collector: failed to handle message
+Traceback (most recent call last):
+  File "C:\Prisma\collector.py", line 10, in run
+    handle(msg)
+ValueError: bad chunk
+2026-11-22 00:00:05,500 [INFO] pz.collector: connecting to amqps://prisma:FakePass123@10.10.10.1:5671/ password=hunter2
+2026-11-22 00:00:06,000 [ERROR] [MainThread] pz_core_libs.recording_time_watch: RecordingTimeWatch: Invalid recording: None jumped from 2026-11-22 00:00:04 to 2026-11-22 00:00:06

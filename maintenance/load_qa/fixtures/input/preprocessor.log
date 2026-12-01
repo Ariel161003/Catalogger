@@ -1,0 +1,4 @@
+21/11/26 13:57:08.083 <INFO> [tid=7676] (DataChunksPublisher.cpp:99) publish: chunk 12 sent
+21/11/26 13:57:08.05 <WARNING> [tid=7676] (Source.cpp:12) read: buffer 80% full
+continuation detail line
+21/11/26 13:57:09.7 <error> [tid=100] (Main.cpp:1) main: digitizer card not responding

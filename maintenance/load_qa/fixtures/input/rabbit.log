@@ -1,0 +1,4 @@
+2026-11-21 08:21:30.010000+02:00 [debug] <0.27120.436> User 'prisma' authenticated successfully by backend rabbit_auth_backend_internal
+2026-11-21 08:21:31.500000+02:00 [warning] <0.27121.436> closing AMQP connection <0.27121.436> (10.0.0.5:51234 -> 10.0.0.1:5672, vhost: '/', user: 'prisma'):
+client unexpectedly closed TCP connection
+2026-11-21 08:21:32.000000-05:30 [info] <0.1.0> negative offset check
