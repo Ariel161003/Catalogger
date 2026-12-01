@@ -1,0 +1,2 @@
+# QA fixtures are byte-exact test data: never convert their line endings
+maintenance/*/fixtures/** -text
