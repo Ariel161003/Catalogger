@@ -1,0 +1,6 @@
+# Catalogger - Python 3.12+ (tested on 3.14.0)
+#   python -m pip install -r requirements.txt
+# The web server and UI use only the standard library; these two are for the database and ingest.
+
+duckdb>=2.0.1,<3      # the log database (backend/db.py, db/ingest/ingest.py)
+pyarrow>=26.0.1       # parquet staging files written by the parsers (db/ingest/*.py)

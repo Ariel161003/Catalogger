@@ -1,0 +1,29 @@
+# Data and databases
+db/data/
+staging/
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# Elasticsearch install / download (BE snapshot restore)
+es/
+es_dl/
+
+# Old copy of db/ingest/, no longer used
+logdb/
+
+# Run output
+*.log
+maintenance/*/reports/
+
+# Python
+__pycache__/
+*.pyc
+*.tmp
+.venv/
+
+# IDE / local tool state
+.idea/
+.vscode/
+.claude/launch.json
+.claude/settings.local.json

@@ -1,0 +1,37 @@
+# The edge services shown by the "Important logs only" button.
+#
+# Each [[machine]] is one kind of edge machine, recognised by its host name. Each service is a regular
+# expression searched in the component name (case-insensitive), so small naming differences between
+# systems and versions still match (udp_forwarder_receiver / udp_forwarder_receiver_combiner, analyser /
+# analyzer, ...). Network (switch) and backend (BE) logs are not affected by the button.
+#
+# An edge machine that matches no [[machine]] keeps all its services. The server re-reads this file
+# by itself when it changes; refresh the page.
+
+[[machine]]
+name = "Interrogator (Int)"
+hosts = '^prisma-|interrogator'
+services = [
+  { name = "decimator_f16",        match = 'decimator' },
+  { name = "udp_forwarder_sender", match = 'udp_?forward(er)?_?send' },
+  { name = "peripherals",          match = 'peripheral' },
+  { name = "preprocessor",         match = 'preprocessor' },
+  { name = "supervisor",           match = 'supervisor' },
+  { name = "rabbitmq",             match = 'rabbit_?mq' },
+  { name = "recorders",            match = 'recorder' },          # prp_recorder, otdrx_recorder, otdry_recorder, smart_recorder
+]
+
+[[machine]]
+name = "Analyzer (Ana)"
+hosts = '^analy[sz]er-'
+services = [
+  { name = "collector",              match = 'collector' },
+  { name = "externalizer",           match = 'externali[sz]er' },
+  { name = "forwarder_analyser",     match = 'forward(er)?_?analy[sz]' },
+  { name = "heatmap_recorder",       match = 'heat_?maps?_?recorder' },   # heatmap_recorder_perimiter
+  { name = "ml_algo_alerts",         match = 'ml_algo_alerts' },
+  { name = "ml_algo_heatmaps",       match = 'ml_algo_heatmaps' },
+  { name = "supervisor",             match = 'supervisor' },
+  { name = "rabbitmq",               match = 'rabbit_?mq' },
+  { name = "udp_forwarder_receiver", match = 'udp_?forward(er)?_?receiv' },   # also udp_forwarder_receiver_combiner
+]

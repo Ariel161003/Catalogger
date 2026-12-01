@@ -1,0 +1,512 @@
+# Report rules: known log messages -> what they mean and what to check.
+#
+# The Report tab groups the warnings and errors of the chosen time range by message shape, and gives
+# each group to the FIRST rule below that matches it. Groups no rule matches are listed as
+# "Errors without a known explanation". Edit this file to teach the report about new messages;
+# the server re-reads it automatically (no restart needed).
+#
+# Fields
+#   id          unique name
+#   title       short headline shown on the finding
+#   level       critical  = data or detection is likely affected, look now
+#               warning   = something is wrong or degraded, check it
+#               info      = worth knowing, usually not a problem on its own
+#               harmless  = known harmless; only counted, at the bottom of the report
+#   match       regular expression searched in the message (case-insensitive)
+#   layer       optional: edge | network | backend
+#   component   optional: regular expression on the component name (full match)
+#   all_levels  optional, default false: also look at INFO lines (some real problems, like switch
+#               power-supply traps, are logged as INFO). DEBUG lines are never searched. Needs `layer` or
+#               `component`, to keep it fast.
+#   min_count   optional: ignore the group below this many lines in the range (default 1)
+#   events_text optional: text put in the Events tab's "Message contains" filter by "Show events"
+#   meaning     what the message means
+#   suggestion  what to check / do
+#
+# Regular expressions use the RE2 / Python common subset: no look-ahead or back-references.
+
+# ------------------------------------------------------------------ network (Juniper switches)
+
+[[rule]]
+id = "switch-link-down"
+title = "Switch port went down"
+level = "critical"
+layer = "network"
+all_levels = true
+match = 'SNMP_TRAP_LINK_DOWN|LINK_DOWN|ifOperStatus down'
+events_text = "LINK_DOWN"
+meaning = "A port on the switch lost its link. Anything connected through that port (edge machines, the BE, the data diode) was cut off until the link came back."
+suggestion = "Note the port (ifName, e.g. xe-0/2/2) and the time. Open the Timeline at that minute and check whether the edge or BE logged errors at the same time. One drop: check the cable and SFP on that port. Repeated drops (flapping): replace the cable or SFP. Remember the switch clocks are corrected by an estimate, so allow a few minutes either way."
+
+[[rule]]
+id = "switch-psu-failed"
+title = "Switch power supply failed"
+level = "warning"
+layer = "network"
+all_levels = true
+match = 'Power Supply failed|FRU power off|PEM .* (failed|not powered)'
+events_text = "Power Supply"
+meaning = "The switch reports a failed or unpowered power supply (PSU). It keeps running on its other PSU, so it works, but without power redundancy. Junos repeats this trap about every hour, so the count is high even for one fault."
+suggestion = "Check the PSU named in the message on each switch listed: power cable, power feed and the PSU LED. If the site is deliberately wired with a single power feed, note it so this can be ignored."
+
+[[rule]]
+id = "switch-login-failed"
+title = "Failed logins to a switch"
+level = "info"
+layer = "network"
+all_levels = true
+match = 'SSHD_LOGIN_FAILED|Login failed for user'
+events_text = "Login failed"
+meaning = "Someone tried to log in to the switch over SSH with a wrong user name or password."
+suggestion = "A few at a time are usually a mistyped password. Many, or from an unknown address, means someone or something is trying passwords: find the host in the message."
+
+[[rule]]
+id = "switch-phone-home"
+title = "Switch can't reach the Juniper cloud"
+level = "harmless"
+layer = "network"
+match = 'PHCD_|phone-home|Couldn.t resolve host name'
+meaning = "Phone-home: the switch tries to reach Juniper on the internet. Expected on an air-gapped site."
+suggestion = "Nothing to do."
+
+# ------------------------------------------------------------------ edge: data stream
+
+[[rule]]
+id = "optical-box-down"
+title = "Optical box (hardware) not responding or off"
+level = "critical"
+layer = "edge"
+match = 'Sys is off unexpectedly|Timeout exceeded, last good query|closing awg'
+meaning = "The peripherals service lost control of the optical box: it turned off, or stopped answering on its serial connection. The interrogator can't measure while this lasts."
+suggestion = "Check the optical box power and its serial/USB cable to the Int machine. Look at the peripherals log around the first occurrence for the last good reading (temperatures, voltages)."
+
+[[rule]]
+id = "diode-packet-loss"
+title = "Packet loss on the data diode (Int → Ana)"
+level = "critical"
+layer = "edge"
+match = 'missed packets|packets lost: *[1-9]|There is a problem with color'
+meaning = "udp_forwarder on the Analyzer is missing UDP packets sent by the Interrogator over the one-way data diode. Missing packets mean missing data for detection."
+suggestion = "Check the diode link (cable, NIC, link speed) between Int and Ana, and CPU load on both machines at that time. If it happens together with preprocessor restarts, the loss is a side effect of the restart."
+
+[[rule]]
+id = "diode-backpressure"
+title = "Data diode sender is falling behind"
+level = "warning"
+layer = "edge"
+match = 'Processed queue is full'
+meaning = "udp_forwarder_sender on the Int can't send as fast as data arrives, so its queue filled up and data may be dropped."
+suggestion = "Check CPU load on the Int and the diode link speed at that time."
+
+[[rule]]
+id = "recording-none"
+title = "Recorders get chunks without recording info"
+level = "info"
+layer = "edge"
+match = 'RecordingTimeWatch: Invalid recording: None'
+meaning = "The OTDRX / OTDRY recorders receive data chunks whose recording information is empty (None). It is logged for every chunk, so the count is very high. It is known on this software version and seen on every system."
+suggestion = "Only a problem if OTDR recordings are needed and missing. If so, check that the recordings' Prpcast.Info messages reach the recorders."
+
+[[rule]]
+id = "recording-time-jump"
+title = "Gaps or jumps in the recording timestamps"
+level = "warning"
+layer = "edge"
+match = 'RecordingTimeWatch.*jumped from'
+meaning = "Chunk timestamps in the data stream are not continuous: a gap, a duplicate or a step backwards. Each line is one jump."
+suggestion = "Open the Timeline at the first jump and look for a preprocessor or decimator_f16 restart, or diode packet loss, just before it. Jumps without a restart can come from the Int's clock being changed."
+
+[[rule]]
+id = "digitizer-card"
+title = "Digitizer card can't be opened"
+level = "critical"
+layer = "edge"
+match = "openSpcmCard|card at spc[0-9]+ can.t be opened"
+meaning = "The preprocessor could not open the acquisition (digitizer) card in the Int machine, so no optical data is being sampled."
+suggestion = "Check that the card is seen by Windows (Device Manager) and its driver is installed; a reboot of the Int often restores it. If it persists, the card or its slot may be faulty."
+
+[[rule]]
+id = "optical-box-command-timeout"
+title = "Optical box didn't answer a command"
+level = "warning"
+layer = "edge"
+component = 'peripherals'
+match = 'timeout occurred of waiting for a command'
+meaning = "The peripherals service sent a command to the optical box and got no answer in time."
+suggestion = "A few are tolerable. Many in a row point to a loose serial/USB connection or the box rebooting: check the box and its cable."
+
+[[rule]]
+id = "recording-changed"
+title = "Components switched to a new recording"
+level = "info"
+layer = "edge"
+match = 'Received PrpInfo of a different recording'
+meaning = "A component received data from a new recording id: the data stream was restarted (new recording)."
+suggestion = "Expected after a preprocessor restart. Many without restarts mean the source keeps restarting recordings."
+
+[[rule]]
+id = "slow-publish"
+title = "Preprocessor publishing is slow"
+level = "warning"
+layer = "edge"
+component = 'preprocessor'
+match = 'publish time is [0-9]+ micro'
+meaning = "The preprocessor took more than its budget (around 0.1 s) to publish a data chunk to RabbitMQ."
+suggestion = "Check CPU / disk load on the Int and RabbitMQ health at those times. Occasional lines are fine; long runs mean the pipeline can't keep up."
+
+[[rule]]
+id = "no-input-data"
+title = "A processing step is waiting for input"
+level = "info"
+layer = "edge"
+match = 'Waiting for Prp(Info)?Message: Timeout received'
+meaning = "A consumer (e.g. ml_algo_alerts, ml_algo_heatmaps) got no message on its input queue within its timeout. On ml_algo_alerts this is logged about every second when there are no new heatmaps, so a high count alone is normal."
+suggestion = "Worth checking only if the component that feeds it also stopped: e.g. ml_algo_heatmaps silent while ml_algo_alerts waits means detection got no data. The Timeline (group by component) shows this."
+
+# ------------------------------------------------------------------ edge: processes and broker
+
+[[rule]]
+id = "process-cooldown"
+title = "Supervisor stopped restarting a process (cooldown)"
+level = "critical"
+layer = "edge"
+component = 'supervisor'
+all_levels = true
+match = 'held in cooldown|forcing kill'
+meaning = "A process crashed or hung so often that supervisor paused it (cooldown), or had to kill it by force."
+suggestion = "Open that process's own log just before the first cooldown: the reason for the crashes is there. While it is held, that part of the system is not running."
+
+[[rule]]
+id = "queue-threshold-stop"
+title = "Process stopped because its queue filled up"
+level = "warning"
+layer = "edge"
+component = 'supervisor'
+all_levels = true
+match = 'stop [A-Za-z0-9_]+: queue threshold violation'
+meaning = "Supervisor stopped a process because its RabbitMQ input queue grew past the allowed size: the process could not keep up, or stopped consuming."
+suggestion = "Look at the process's log before the stop for errors or slow operations, and at disk space if it is a recorder."
+
+[[rule]]
+id = "bit-run-finished"
+title = "BIT check runs finished"
+level = "harmless"
+layer = "edge"
+component = 'supervisor'
+match = "process '(bit_[a-z_]+|[a-z_]+_bit)' stopped, exitCode 0"
+meaning = "BIT tests run as short jobs; exit code 0 is a normal finish."
+suggestion = "Nothing to do."
+
+[[rule]]
+id = "keepalive-failure"
+title = "Process stopped answering supervisor"
+level = "warning"
+layer = "edge"
+component = 'supervisor'
+match = 'keep alive failure'
+meaning = "A process didn't send its keep-alive to supervisor in time (about 50 s): it hung or was too busy. Supervisor restarts it."
+suggestion = "Open the named process's log just before: look for long operations, a stuck connection, or memory trouble."
+
+[[rule]]
+id = "process-stopped"
+title = "Processes stopped and were restarted"
+level = "warning"
+layer = "edge"
+component = 'supervisor'
+match = "process '[^']+' stopped, exitCode"
+meaning = "Supervisor saw a process exit and restarted it. Restarts of preprocessor or decimator_f16 interrupt the data stream for everything after them; restarts of forwarder_analyser interrupt the data sent to the BE."
+suggestion = "Use the variants below to see which processes. For each, click Show events and read that process's own log just before the stop. The same process stopping again and again points to a crash loop; processes stopping together point to a shared cause (broker, machine, dependency)."
+
+[[rule]]
+id = "amqp-timeout"
+title = "RabbitMQ didn't answer in time"
+level = "warning"
+layer = "edge"
+match = 'amqp_queue_declare.*failed.*timed out|AMQP availability DOWN'
+meaning = "Supervisor's queue monitor asked RabbitMQ about a queue and got no answer in time: the broker was overloaded, stalled, or the machine was frozen."
+suggestion = "Look at RabbitMQ's own log (component rabbitmq) on the same machine and minutes: memory or disk alarms, many connections closing. Bursts that line up with process restarts usually come from the restart."
+
+[[rule]]
+id = "rabbit-missing-queue"
+title = "A consumer asked for a queue that doesn't exist"
+level = "warning"
+component = 'rabbitmq'
+match = "no queue '[^']+'"
+meaning = "A process tried to use a RabbitMQ queue that wasn't there: usually it started before the process that creates the queue, or the queue was deleted (e.g. a finished BE job)."
+suggestion = "A few around restarts are normal. Many for the same queue mean the consumer runs while its producer is down: check the producer named in the queue (e.g. forwarder_analyser.decimator_f16 → decimator_f16 on the Int). On the BE, grpc-job queues go with the analysis-job timeouts."
+
+[[rule]]
+id = "rabbit-blank-login"
+title = "Login to RabbitMQ with no user name"
+level = "warning"
+component = 'rabbitmq'
+match = "login refused: user '' attempted to log in with a blank password"
+meaning = "Something on this machine keeps connecting to RabbitMQ (port 5672, from 127.0.0.1) without a user name, and is refused."
+suggestion = "Find the local tool or service with missing RabbitMQ settings, often a monitoring plugin. It doesn't affect the system's own connections, which use TLS on 5671."
+
+[[rule]]
+id = "rabbit-multiline"
+title = "Continuation lines of RabbitMQ error reports"
+level = "harmless"
+component = 'rabbitmq'
+match = '^\s'
+meaning = "RabbitMQ writes some errors over many indented lines; each of these is one line of such a report. The report's first line is counted on its own."
+suggestion = "Nothing to do."
+
+[[rule]]
+id = "rabbit-disconnects"
+title = "Clients disconnecting from RabbitMQ"
+level = "info"
+component = 'rabbitmq'
+match = 'client unexpectedly closed TCP connection|closing AMQP connection|Channel error on connection|Error on AMQP connection|missed heartbeats from client|connection_forced|^shutdown$|errorContext'
+meaning = "A client closed its RabbitMQ connection without saying goodbye. Every process restart causes some of these."
+suggestion = "Compare with process restarts at the same time. Many with no restarts point to network trouble or a client stuck in a reconnect loop."
+
+[[rule]]
+id = "rabbit-tls-noise"
+title = "RabbitMQ TLS key-update messages"
+level = "harmless"
+component = 'rabbitmq'
+match = 'TLS sender recived unexpected event|message_not_understood|key_update|Non-AMQP exit reason|reason: \[\{type,internal\}|#Ref<|Could not find handle\.exe'
+meaning = "Pieces of a multi-line RabbitMQ TLS key-update message, and a missing Windows helper tool. Harmless."
+suggestion = "Nothing to do."
+
+[[rule]]
+id = "broker-reconnect"
+title = "Processes reconnecting to RabbitMQ"
+level = "info"
+layer = "edge"
+match = 'Connection reset exception, attempting to reconnect'
+meaning = "A process lost its RabbitMQ connection and is reconnecting."
+suggestion = "Look at RabbitMQ and process restarts at the same time; reconnects that run up to the limit (e.g. 60 of 60) end in a restart."
+
+[[rule]]
+id = "mongo-no-auth"
+title = "MongoDB runs without access control"
+level = "info"
+component = 'mongod'
+match = 'Access control is not enabled'
+meaning = "MongoDB on this machine accepts connections without a password."
+suggestion = "Acceptable on an isolated machine; note it for security reviews."
+
+[[rule]]
+id = "diode-metrics-publish"
+title = "Diode sender can't publish its own metrics"
+level = "info"
+component = 'udp_forwarder_sender'
+match = 'Failed to publish metrics message via AsyncProducer'
+meaning = "udp_forwarder_sender failed to publish its statistics. Only the metrics are affected, not the data."
+suggestion = "Nothing to do, unless diode statistics are needed."
+
+# ------------------------------------------------------------------ edge: BIT (built-in tests)
+
+[[rule]]
+id = "bit-ui-not-consuming"
+title = "Nobody is consuming alerts / status (UI or BE not connected)"
+level = "critical"
+layer = "edge"
+match = 'Bit Failed!!! .*(ui_backend_consumes|consumed_by_ui)'
+meaning = "BIT found no consumer on the alerts or status queue: the UI / BE side is not connected to this edge system, so alerts are not delivered."
+suggestion = "Check the BE (webapp alert-manager / socket-manager) and the forwarder to the BE at that time. If the system was not meant to be connected yet, ignore."
+
+[[rule]]
+id = "bit-no-data"
+title = "BIT: a component received no data"
+level = "warning"
+layer = "edge"
+match = 'Bit Failed!!! .*data_received'
+meaning = "A BIT check found that a component got no messages on its input queue during the check period. The variants below name the component and queue."
+suggestion = "Follow the data path backwards from the named component: which step before it went silent or restarted at that time? The Critical events tab and the Timeline show silent components."
+
+[[rule]]
+id = "bit-fiber-baseline"
+title = "BIT: fiber inspector has no baseline"
+level = "warning"
+layer = "edge"
+match = 'Bit Failed!!! .*no_fiber_baseline'
+meaning = "The fiber inspector has no baseline for the fiber, so it can't judge the fiber's health."
+suggestion = "Create or restore the fiber baseline for this site."
+
+[[rule]]
+id = "bit-queue-filling"
+title = "BIT: a processing queue is filling up"
+level = "warning"
+layer = "edge"
+match = 'Bit Failed!!! .*(_filling|LessThanBit)'
+meaning = "A RabbitMQ queue holds more messages than allowed: its consumer is slow or stopped."
+suggestion = "Check the consumer named in the queue for restarts or errors at that time."
+
+[[rule]]
+id = "bit-uptime-state"
+title = "BIT: a process restarted recently or isn't running"
+level = "warning"
+layer = "edge"
+match = 'Bit Failed!!! .*(_uptime|_state)'
+meaning = "BIT found a process with low uptime (it restarted) or not in the running state."
+suggestion = "See the process restarts finding, or open supervisor's log for that process."
+
+[[rule]]
+id = "bit-other"
+title = "BIT: other failed checks"
+level = "warning"
+layer = "edge"
+match = 'Bit Failed!!!'
+meaning = "A built-in test failed. The variants below name each check."
+suggestion = "Each line names the check and the metric it read. Checks that fail all the time since the start of the logs are usually configuration; new failures are the interesting ones."
+
+[[rule]]
+id = "bit-telegraf-unreachable"
+title = "BIT can't read the metrics endpoint"
+level = "warning"
+layer = "edge"
+match = 'port=9273.*Max retries exceeded'
+meaning = "BIT reads all its metrics from telegraf on port 9273 and could not connect, so every BIT result in that period is unknown."
+suggestion = "Check that telegraf is running on that machine (Timeline: telegraf component) and that its certificate is valid."
+
+[[rule]]
+id = "bit-metric-missing"
+title = "BIT can't find some metrics"
+level = "info"
+layer = "edge"
+match = 'Metric not found for BIT|Metric [a-z_]+ timeout expired'
+meaning = "BIT looks for a metric it expects and doesn't find it, or finds it too old. Very frequent on this software version, mostly for components that don't run at this site."
+suggestion = "Ignore unless the metric belongs to a component that should be running."
+
+# ------------------------------------------------------------------ edge: machine / monitoring
+
+[[rule]]
+id = "ca-key-on-machine"
+title = "CA private key stored on the machine"
+level = "warning"
+layer = "edge"
+match = 'Private CA key file is found in certificates directory'
+meaning = "The certificate authority's private key (prisma_ca_key.pem) is in the machine's certificate folder. Anyone with access to the machine could issue trusted certificates."
+suggestion = "Remove prisma_ca_key.pem from the machine and keep it offline. The machine only needs its own certificate, its key and prisma_ca.pem."
+
+[[rule]]
+id = "cert-folder-extra"
+title = "Extra files in the certificate folder"
+level = "info"
+layer = "edge"
+match = 'Certificates directory contains more than 3 files'
+meaning = "The certificate folder holds more files than expected (usually the CA key, or another machine's certificates)."
+suggestion = "Clean the folder up to the machine's own certificate, its key and prisma_ca.pem."
+
+[[rule]]
+id = "nas-metrics"
+title = "NAS storage metric script fails"
+level = "info"
+component = 'telegraf'
+match = 'nas_storage_metrics'
+meaning = "telegraf runs a script that measures NAS storage, and it exits with an error. Only that metric is missing."
+suggestion = "If NAS storage is used at this site, check the NAS settings and connection; otherwise ignore."
+
+[[rule]]
+id = "gpu-metrics"
+title = "GPU per-process metrics not available"
+level = "harmless"
+component = 'telegraf'
+match = 'NVML error'
+meaning = "Windows blocked telegraf from listing processes on the GPU. Only per-process GPU metrics are missing."
+suggestion = "Nothing to do."
+
+[[rule]]
+id = "telegraf-stderr-info"
+title = "telegraf script messages logged as errors"
+level = "harmless"
+component = 'telegraf'
+match = 'stderr: "# INFO|stderr: "# WARNING: Supervisor RPC|Collection took longer than expected'
+meaning = "Informational output of telegraf's scripts, logged as errors because it is printed to stderr."
+suggestion = "Nothing to do."
+
+[[rule]]
+id = "mongo-socket"
+title = "MongoDB connectivity checks"
+level = "harmless"
+component = 'mongod'
+match = 'Failed to check socket connectivity|shardConnPoolStats command is deprecated'
+meaning = "Routine MongoDB connection-pool messages."
+suggestion = "Nothing to do."
+
+[[rule]]
+id = "classifier-timeout"
+title = "Alert-level classifier waiting"
+level = "info"
+match = '[a-z_]+: time passed from last timeout'
+meaning = "A component (e.g. alert_level_classifier, externalizer) reports how long it has been since its last input."
+suggestion = "Nothing to do unless alerts are missing."
+
+[[rule]]
+id = "dev-package-warning"
+title = "Packaging warnings"
+level = "harmless"
+match = "Package is not installed. Run 'pip install -e \\.'"
+meaning = "A development-only message printed at start-up."
+suggestion = "Nothing to do."
+
+# ------------------------------------------------------------------ backend (BE cluster)
+
+[[rule]]
+id = "be-crashloop"
+title = "A BE container keeps crashing"
+level = "critical"
+layer = "backend"
+match = 'CrashLoopBackOff'
+events_text = "CrashLoopBackOff"
+meaning = "Kubernetes keeps restarting a container that exits right after it starts. The container is named in the message (container=…)."
+suggestion = "Read that container's log just before each restart (Show events, then the container as component). Usual causes: a dependency it can't reach, bad configuration, or not enough memory."
+
+[[rule]]
+id = "be-grpc-timeout"
+title = "BE analysis jobs timed out"
+level = "critical"
+layer = "backend"
+match = 'Grpc server timed out|Keepalive timeout|Shutdown initiated for exception|forcing shutdown|Input thread did not exit|Received exception from process thread'
+meaning = "BE analysis jobs (grpc-server / baby_analyzer, pods grpc-job-*) shut down because their gRPC connection timed out. Each line is one job lost."
+suggestion = "Check BE load (CPU, GPU), RabbitMQ on the BE, and whether the edge was still sending data at that time. Many in a short time means BE processing stopped."
+
+[[rule]]
+id = "be-probe-failed"
+title = "BE health checks failing"
+level = "warning"
+layer = "backend"
+match = '(Readiness|Liveness|Startup) probe failed|Unhealthy'
+meaning = "Kubernetes health checks for a BE container failed. Enough failures make Kubernetes restart it or stop sending it traffic."
+suggestion = "See which container (in the message) and whether it was restarted afterwards."
+
+[[rule]]
+id = "be-alert-times"
+title = "Alerts with end time before start time"
+level = "warning"
+layer = "backend"
+match = 'Alert end time cannot be before start time'
+meaning = "The BE alert-manager received alerts whose end is before their start. Usually a clock difference between the edge machines and the BE."
+suggestion = "Compare the machines' clocks (Data tab → Clock corrections). The edge machines' Windows time service is known not to be synchronised."
+
+[[rule]]
+id = "be-grafana-maintenance"
+title = "Grafana maintenance task fails"
+level = "info"
+layer = "backend"
+match = 'Running maintenance failed'
+meaning = "Grafana's periodic clean-up failed. Dashboards keep working."
+suggestion = "Nothing urgent; check Grafana's storage if it continues."
+
+[[rule]]
+id = "be-lb-network"
+title = "BE load-balancer nodes can't probe each other over UDP"
+level = "info"
+layer = "backend"
+component = 'speaker'
+match = 'UDP probes failed|Refuting a suspect message|Reconciler error'
+meaning = "MetalLB's speakers on the BE nodes reach each other over TCP but not UDP. The service addresses keep working, but failover between nodes may be slower."
+suggestion = "Check that UDP port 7946 is open between the BE nodes."
+
+[[rule]]
+id = "be-harmless"
+title = "Known harmless BE warnings"
+level = "harmless"
+layer = "backend"
+match = 'older then maxEventAgeSeconds|deprecated since|is deprecated in|fully-formed single-node cluster|samples that are too old|No files matching import glob|SessionAffinity is ignored|Expected only float32 data type|Waiting for output loop to finish|Object not found, likely deleted|internal nfft is|internal_nfft is|out of the overlap .* minimum limitation|error syncing CronJobController'
+meaning = "Deprecation notices, a single-node Elasticsearch notice, old Kubernetes events being dropped and similar."
+suggestion = "Nothing to do."

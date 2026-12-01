@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catalogger</title>
+<link rel="icon" type="image/png" href="cat-analyzer-logo.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="picking">
+<!-- ======================= START SCREEN: choose the system -->
+<div id="picker">
+  <div class="picker-box">
+    <div class="brand big">
+      <img class="logo" src="prisma-logo.png" alt="Prisma" width="34" height="32">
+      Catalogger
+    </div>
+    <h1>Which system?</h1>
+    <p class="sub">Enter the system number (the last part of the machine name, e.g. <b>1064</b> in prisma-210-1064) or its name.</p>
+    <form id="pk-form" class="pk-form" autocomplete="off">
+      <input id="pk-input" placeholder="System number or name" list="pk-list" aria-label="System number or name">
+      <datalist id="pk-list"></datalist>
+      <button class="btn primary" type="submit">Open</button>
+    </form>
+    <div id="pk-msg" class="pk-msg" role="status"></div>
+    <div class="pk-head sub">Systems in the database</div>
+    <div id="pk-cards" class="pk-cards"><div class="busy">Loading…</div></div>
+  </div>
+</div>
+
+<header class="top">
+  <div class="brand">
+    <img class="logo" src="prisma-logo.png" alt="Prisma" width="25" height="24">
+    Catalogger
+  </div>
+  <button class="sys-btn" id="sys-btn" title="Switch to another system">System <b id="sys-num"></b> <span id="sys-name" class="sys-name"></span> <span aria-hidden="true">▾</span></button>
+  <nav class="tabs" id="tabs">
+    <button data-tab="timeline">Timeline</button>
+    <button data-tab="critical">Critical events</button>
+    <button data-tab="report">Report</button>
+    <button data-tab="events">Events</button>
+    <!-- Hidden for now; the tabs still work. To bring them back, remove `hidden` here and in HIDDEN_TABS (app.js). -->
+    <button data-tab="queries" hidden>Queries</button>
+    <button data-tab="sql" hidden>SQL</button>
+    <button data-tab="data">Data</button>
+  </nav>
+  <div class="range">
+    <label for="g-from">From (UTC)</label><input id="g-from" type="datetime-local" step="1">
+    <label for="g-to">To</label><input id="g-to" type="datetime-local" step="1">
+    <select id="g-preset" title="Quick ranges">
+      <option value="">Quick range…</option>
+      <option value="all">All data</option>
+      <option value="7d">Last 7 days of data</option>
+      <option value="1d">Last 24 h of data</option>
+      <option value="6h">Last 6 h of data</option>
+      <option value="1h">Last hour of data</option>
+    </select>
+  </div>
+</header>
+
+<main>
+  <!-- ======================= TIMELINE -->
+  <section class="view" id="v-timeline">
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <h2>System timeline</h2>
+          <div class="sub">Drag across the chart to zoom in. Click a bar to open those events. Times are UTC with clock corrections applied.</div>
+        </div>
+        <div class="spacer"></div>
+        <div class="filters" style="margin:0">
+          <label class="f"><span>Lanes</span>
+            <select id="tl-group">
+              <option value="layer">Per layer</option>
+              <option value="host">Per host</option>
+              <option value="component">Per component</option>
+            </select></label>
+          <label class="f"><span>Show</span>
+            <select id="tl-metric">
+              <option value="problems">Warnings & errors</option>
+              <option value="errors">Errors only</option>
+              <option value="all">All log volume</option>
+            </select></label>
+          <label class="f"><span>Layer</span><select id="tl-layer" class="sel-layer"></select></label>
+          <label class="check" style="padding-bottom:6px" title="Switch PHCD_CULR messages and BE CoreDNS lookup timeouts"><input type="checkbox" id="tl-noise" checked> Hide known noise</label>
+          <label class="check imp-label" style="padding-bottom:6px"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+          <div class="f"><span>&nbsp;</span><div class="row" style="gap:4px">
+            <button class="btn" id="tl-out" title="Zoom out">− Zoom out</button>
+            <button class="btn" id="tl-reset" title="Whole data range">Reset</button>
+          </div></div>
+        </div>
+      </div>
+      <div class="legend" id="tl-legend"></div>
+      <div id="tl-body" style="margin-top:10px"></div>
+    </div>
+  </section>
+
+  <!-- ======================= CRITICAL EVENTS -->
+  <section class="view" id="v-critical">
+    <div class="row" style="margin-bottom:12px;align-items:flex-end">
+      <div>
+        <h2 style="margin:0;font-size:17px">Critical events</h2>
+        <div class="sub" id="cr-sub"></div>
+      </div>
+      <div class="spacer"></div>
+      <label class="check"><input type="checkbox" id="cr-warn"> Include warnings</label>
+      <label class="check" title="Switch PHCD_CULR messages and BE CoreDNS lookup timeouts"><input type="checkbox" id="cr-noise" checked> Hide known noise</label>
+      <label class="check imp-label"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+      <label class="check" title="Leave out the built-in test processes (bit_status, bit_test, bit_system, *_bit) and supervisor's lines about them"><input type="checkbox" class="bit-toggle" id="cr-bit"> Ignore BIT checks</label>
+    </div>
+    <div id="cr-map" class="flowmap"></div>
+    <div class="card" id="cr-list"></div>
+  </section>
+
+  <!-- ======================= REPORT -->
+  <section class="view" id="v-report">
+    <div class="row" style="margin-bottom:10px">
+      <div>
+        <h2 style="margin:0;font-size:17px">Report</h2>
+        <div class="sub" id="rp-sub">A summary of the problems in the From – To range at the top of the page, with what each means and what to check.</div>
+      </div>
+      <div class="spacer"></div>
+      <label class="check" title="Leave out the built-in test processes (bit_status, bit_test, bit_system, *_bit) and supervisor's lines about them"><input type="checkbox" class="bit-toggle" id="rp-bit"> Ignore BIT checks</label>
+      <label class="check imp-label"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+      <button class="btn" id="rp-expand" title="Open or close every finding">Expand all</button>
+      <button class="btn" id="rp-copy" title="Copy the report as plain text, e.g. for a ticket or an email">Copy as text</button>
+      <button class="btn" id="rp-export" title="Save the report as a standalone HTML file that opens in any browser, e.g. to attach to a ticket or an email">Export HTML</button>
+    </div>
+    <div id="rp-body"></div>
+  </section>
+
+  <!-- ======================= EVENTS -->
+  <section class="view" id="v-events">
+    <div class="card">
+      <h2>Events</h2>
+      <div class="sub" style="margin-bottom:10px">Raw log lines from every layer. Click a row to see the lines around it in the original file.</div>
+      <div class="filters">
+        <label class="f"><span>Layer</span><select id="ev-layer" class="sel-layer"></select></label>
+        <label class="f"><span>Host</span><select id="ev-host" class="sel-host"></select></label>
+        <label class="f"><span>Component</span><select id="ev-component" class="sel-component"></select></label>
+        <label class="f"><span>Min severity</span><select id="ev-sev" class="sel-sev"></select></label>
+        <label class="f"><span>Message contains</span><input id="ev-text" placeholder="e.g. timeout"></label>
+        <label class="check" style="padding-bottom:6px"><input type="checkbox" id="ev-noise" checked> Hide known noise</label>
+        <label class="check imp-label" style="padding-bottom:6px"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+        <label class="f"><span>Order</span><select id="ev-order"><option value="asc">Oldest first</option><option value="desc">Newest first</option></select></label>
+        <button class="btn" id="ev-go" title="Run the search again">Refresh</button>
+      </div>
+      <div id="ev-body"></div>
+    </div>
+  </section>
+
+  <!-- ======================= QUERIES -->
+  <section class="view" id="v-queries">
+    <div class="q-layout">
+      <div class="card q-list" id="q-list"></div>
+      <div>
+        <div class="card" id="q-panel"><div class="sub">Pick a question on the left.</div></div>
+        <div id="q-result"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= SQL -->
+  <section class="view" id="v-sql">
+    <div class="sql-layout">
+      <div class="card">
+        <h2>SQL</h2>
+        <div class="sub" style="margin-bottom:8px">Read-only DuckDB SQL. Ctrl+Enter runs. Start from <code>ev</code> (all events, clock-corrected) or <code>problems</code> (warnings and worse).</div>
+        <textarea class="sql" id="sql-text" spellcheck="false">SELECT layer, host, component, sev, count(*) AS n
+FROM ev
+WHERE t BETWEEN TIMESTAMP '2026-11-19 06:00' AND TIMESTAMP '2026-11-19 14:00'
+  AND sev IN ('ERROR', 'CRITICAL')
+GROUP BY ALL
+ORDER BY n DESC</textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="btn primary" id="sql-go">Run</button>
+          <label class="check">Max rows <input id="sql-limit" type="number" value="1000" min="1" max="50000" style="width:90px"></label>
+          <div class="spacer"></div><span class="sub" id="sql-info"></span>
+        </div>
+      </div>
+      <div class="card"><h3>Tables & views</h3><div class="schema" id="sql-schema"></div></div>
+    </div>
+    <div id="sql-result"></div>
+  </section>
+
+  <!-- ======================= DATA -->
+  <section class="view" id="v-data">
+    <div class="card">
+      <h2>System settings</h2>
+      <div class="sub" style="margin-bottom:10px">Kept in <code id="ss-file">system.toml</code> next to this system's database, so they survive reloads. Until you change them, the kinds of logs are <b>automatic</b>: on when such logs are loaded. Once set, an unticked kind is hidden everywhere in the app and a ticked one with no logs loaded is reported as missing.</div>
+      <form id="ss-form" class="filters" autocomplete="off">
+        <label class="f" style="flex:1;min-width:220px;max-width:420px"><span>Name</span><input id="ss-name" maxlength="80" placeholder="e.g. the site name"></label>
+        <div class="f"><span>This system has</span><div class="row" style="gap:14px;padding:5px 0">
+          <label class="check"><input type="checkbox" checked disabled> Edge logs (Ana / Int)</label>
+          <label class="check"><input type="checkbox" id="ss-switch" data-flag="switch_logs"> Switch logs <span class="auto-tag" id="ss-switch-auto">automatic</span></label>
+          <label class="check"><input type="checkbox" id="ss-be" data-flag="be_logs"> BE (Kubernetes) logs <span class="auto-tag" id="ss-be-auto">automatic</span></label>
+        </div></div>
+        <button class="btn primary" type="submit">Save</button>
+        <button class="btn" type="button" id="ss-auto" title="Let both kinds of logs follow what is loaded again">Back to automatic</button>
+        <span id="ss-msg" class="sub" role="status"></span>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Add data</h2>
+      <div class="sub" style="margin-bottom:10px">
+        Point at any folder with one system's logs. Its sub-folders are searched too, and each item is recognised by
+        what it contains: edge exports (zipped or unzipped, any name), switch PuTTY captures, alert CSVs and heatmap
+        recordings. The system number is read from the logs. Files loaded before are skipped. Reading the files
+        runs while the app keeps working. Then only the new files are added to this system's database: it is offline for seconds to a couple of minutes (Rebuild everything: a full rebuild, several minutes).
+      </div>
+      <div class="filters">
+        <label class="f" style="flex:1;min-width:320px"><span>Folder (as seen from the server)</span>
+          <input id="in-root" placeholder="\\10.50.0.38\d\Sites\Panda\operations\2026-11\2026-11-22"></label>
+        <div class="f"><span>Sources</span><div class="row" style="gap:10px;padding:5px 0">
+          <label class="check"><input type="checkbox" class="in-src" value="ana" checked> Ana</label>
+          <label class="check"><input type="checkbox" class="in-src" value="int" checked> Int</label>
+          <label class="check"><input type="checkbox" class="in-src" value="switch" checked> Switches</label>
+        </div></div>
+        <label class="check" style="padding-bottom:6px"><input type="checkbox" id="in-force"> Re-parse everything</label>
+        <label class="check" style="padding-bottom:6px" title="Normally a load only adds the new files to the database (seconds to a couple of minutes). This rebuilds the whole database from every file loaded so far (10+ minutes for a big system); Re-parse everything does it too."><input type="checkbox" id="in-full"> Rebuild everything</label>
+        <button class="btn primary" id="in-go">Load</button>
+        <button class="btn" id="in-sql" title="Rebuild the views and summary tables only">Refresh summaries</button>
+      </div>
+      <div id="in-status"></div>
+    </div>
+    <details class="card fold" data-section="tables"><summary><h2>What is in the database</h2><span class="sub">tables and row counts</span></summary><div class="fold-body"></div></details>
+    <details class="card fold" data-section="clock"><summary><h2>Clock corrections</h2><span class="sub">how much each host's timestamps are shifted</span></summary><div class="fold-body"></div></details>
+    <details class="card fold" data-section="network"><summary><h2>Network</h2><span class="sub">addresses other computers can use, and who is allowed in</span></summary><div class="fold-body"></div></details>
+    <details class="card fold" data-section="inventory"><summary><h2>Source files</h2><span class="sub">log files and archives that were loaded</span></summary><div class="fold-body"></div></details>
+  </section>
+</main>
+
+<div id="tip"></div>
+<aside id="drawer" aria-label="Log context">
+  <div class="dh"><b id="dr-title">Context</b><div class="spacer"></div><button class="btn" id="dr-close">Close</button></div>
+  <div class="db" id="dr-body"></div>
+</aside>
+
+<script src="charts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

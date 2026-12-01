@@ -1,0 +1,47 @@
+# Catalogger settings. Paths are relative to this folder. Command-line options override these.
+# Use 'single quotes' for Windows paths so backslashes stay as they are.
+
+[network]
+# Where the web server listens:
+#   "dhcp"      - the address this PC got from the DHCP server (found automatically at start-up)
+#   "localhost" - this PC only
+#   "all"       - every network interface
+#   "10.50.0.60" - a fixed address
+host = "dhcp"
+port = 8600
+
+# Only needed if the PC has more than one DHCP address and the wrong one is picked
+# (run `python backend/netinfo.py` to see them). Example: "Ethernet".
+interface = ""
+
+# Also answer on http://localhost:<port>. Off: the app is only on the DHCP address
+# (if no network address can be found at all, it falls back to localhost so it still starts).
+also_localhost = false
+
+# If the DHCP lease changes the address, move the server to the new one (checked every N seconds; 0 = off).
+recheck_ip_seconds = 60
+
+# Who may open the app (there is no login, so keep this tight):
+#   "auto"            - this PC + the local subnet of the DHCP address (e.g. 10.50.0.0/22)
+#   "10.50.0.0/16"    - any IP or CIDR range
+#   []                - everyone
+allowed_clients = ["auto"]
+
+[app]
+open_browser = true
+
+[database]
+# One database per system: <folder>/<system>/logs.duckdb (+ its parse cache in <folder>/<system>/staging).
+folder = 'db/data/systems'
+
+[ingest]
+# The system number is read from each folder's edge zips (system_config/<host>_effective_params.yaml,
+# host prisma-210-1064 -> system 1064). This one is used for data loaded before systems existed.
+default_system = "1064"
+
+# Share of this PC's RAM a database rebuild may use (the rest spills to db/data/tmp on disk).
+# Without a cap a rebuild of ~90M log lines took 87 GB.
+memory_share = 0.5
+
+# Pre-filled in the Data tab, and the default for db/ingest/ingest.py --root
+default_root = '\\10.50.0.38\d\Sites\Panda\operations\2026-11\2026-11-22'

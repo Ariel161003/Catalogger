@@ -1,0 +1,16 @@
+2026-11-19 06:00:01,123 [ERROR] [MainThread] baby_analyzer.grpc: TimeoutError: Grpc server timed out
+2026-11-19 06:00:02.000000+00:00 [error] <0.1234.0> Channel error on connection <0.1.0>: operation queue.declare caused a channel exception not_found: no queue 'grpc-job-abc' in vhost '/'
+2026-11-19T06:00:03Z W! [outputs.influxdb] Metric buffer overflow; 100 metrics have been dropped
+2026-11-19 06:00:04,000 INFO focus_server.api request done
+2026-11-19 06:00:05,000 - orphan_cleanup - WARNING - nothing to clean
+INFO:     10.50.0.60:5000 - "GET /api/function/x HTTP/1.1" 200 OK
+E1119 06:00:06.123456       1 reflector.go:138] failed to watch *v1.Pod
+[ERROR] plugin/errors: 2 www.googleapis.com. A: read udp 10.42.0.5:4000->8.8.8.8:53: i/o timeout
+cpu,host=worker-node usage_idle=99.1 1763532000000000000
+time="2026-11-19T06:00:07Z" level=warning msg="probe failed" component=speaker
+{"t":{"$date":"2026-11-19T06:00:08.000+00:00"},"s":"E","c":"NETWORK","id":1,"ctx":"conn1","msg":"socket error","attr":{"remote":"10.42.0.9:1234"}}
+{"kind":"Event","type":"Warning","reason":"Unhealthy","involvedObject":{"kind":"Pod","namespace":"metallb-system","name":"speaker-x"},"message":"Liveness probe failed","count":3}
+{"level":"error","appId":"alert-manager","edgeSystemId":"prisma-210-1000","message":"cannot reach edge"}
+{"level":50,"msg":"boom","logger":"socket-manager"}
+{"level":"info","log":{"logger":"x"},"message":{"nested":true}}
+just some text with no known format

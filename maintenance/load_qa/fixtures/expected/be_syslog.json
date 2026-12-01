@@ -1,0 +1,45 @@
+[
+ {
+  "input": "2026-11-19T06:00:09.123456+00:00 worker-node k3s[1234]: E1119 06:00:09.123456    1234 pod_workers.go:965] Error syncing pod",
+  "matched": true,
+  "ts": "2026-11-19 06:00:09.123456",
+  "host": "worker-node",
+  "process": "k3s",
+  "pid": 1234,
+  "level": "ERROR",
+  "logger": "pod_workers.go:965",
+  "thread": null,
+  "message": "Error syncing pod",
+  "raw": null
+ },
+ {
+  "input": "2026-11-19T06:00:10+00:00 master-node uvicorn[55]: INFO:     10.50.0.60:5000 - \"GET /api/proxy/x HTTP/1.1\" 200 OK",
+  "matched": true,
+  "ts": "2026-11-19 06:00:10",
+  "host": "master-node",
+  "process": "uvicorn",
+  "pid": 55,
+  "level": "INFO",
+  "logger": "uvicorn",
+  "thread": null,
+  "message": "10.50.0.60:5000 - \"GET /api/proxy/x HTTP/1.1\" 200 OK",
+  "raw": null
+ },
+ {
+  "input": "2026-11-19T06:00:11Z worker-node sshd[77]: Accepted publickey for ubuntu from 10.50.0.60",
+  "matched": true,
+  "ts": "2026-11-19 06:00:11",
+  "host": "worker-node",
+  "process": "sshd",
+  "pid": 77,
+  "level": null,
+  "logger": null,
+  "thread": null,
+  "message": "Accepted publickey for ubuntu from 10.50.0.60",
+  "raw": null
+ },
+ {
+  "input": "not a syslog line",
+  "matched": false
+ }
+]

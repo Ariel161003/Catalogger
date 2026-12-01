@@ -1,0 +1,38 @@
+[
+ {
+  "source": "int",
+  "host": "prisma-210-1064",
+  "component": "externalizer",
+  "file": "pz_orphan.log",
+  "line_no": 1,
+  "ts": null,
+  "tz": "Asia/Jerusalem",
+  "level": null,
+  "thread": null,
+  "logger": null,
+  "message": "text written before any timestamp",
+  "tag": null,
+  "pid": null,
+  "repeat_count": null,
+  "ts_inferred": true,
+  "extra": null
+ },
+ {
+  "source": "int",
+  "host": "prisma-210-1064",
+  "component": "externalizer",
+  "file": "pz_orphan.log",
+  "line_no": 2,
+  "ts": "2026-11-22 00:00:02.358000",
+  "tz": "Asia/Jerusalem",
+  "level": "INFO",
+  "thread": "MainThread",
+  "logger": "pz.externalizer",
+  "message": "started",
+  "tag": null,
+  "pid": null,
+  "repeat_count": null,
+  "ts_inferred": false,
+  "extra": null
+ }
+]

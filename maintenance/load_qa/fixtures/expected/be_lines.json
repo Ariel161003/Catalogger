@@ -1,0 +1,130 @@
+[
+ {
+  "input": "2026-11-19 06:00:01,123 [ERROR] [MainThread] baby_analyzer.grpc: TimeoutError: Grpc server timed out",
+  "level": "ERROR",
+  "logger": "baby_analyzer.grpc",
+  "thread": "MainThread",
+  "message": "TimeoutError: Grpc server timed out",
+  "raw": null
+ },
+ {
+  "input": "2026-11-19 06:00:02.000000+00:00 [error] <0.1234.0> Channel error on connection <0.1.0>: operation queue.declare caused a channel exception not_found: no queue 'grpc-job-abc' in vhost '/'",
+  "level": "ERROR",
+  "logger": "rabbitmq",
+  "thread": "<0.1234.0>",
+  "message": "Channel error on connection <0.1.0>: operation queue.declare caused a channel exception not_found: no queue 'grpc-job-abc' in vhost '/'",
+  "raw": null
+ },
+ {
+  "input": "2026-11-19T06:00:03Z W! [outputs.influxdb] Metric buffer overflow; 100 metrics have been dropped",
+  "level": "WARNING",
+  "logger": "outputs.influxdb",
+  "thread": null,
+  "message": "Metric buffer overflow; 100 metrics have been dropped",
+  "raw": null
+ },
+ {
+  "input": "2026-11-19 06:00:04,000 INFO focus_server.api request done",
+  "level": "INFO",
+  "logger": "focus_server.api",
+  "thread": null,
+  "message": "request done",
+  "raw": null
+ },
+ {
+  "input": "2026-11-19 06:00:05,000 - orphan_cleanup - WARNING - nothing to clean",
+  "level": "WARNING",
+  "logger": "orphan_cleanup",
+  "thread": null,
+  "message": "nothing to clean",
+  "raw": null
+ },
+ {
+  "input": "INFO:     10.50.0.60:5000 - \"GET /api/function/x HTTP/1.1\" 200 OK",
+  "level": "INFO",
+  "logger": "uvicorn",
+  "thread": null,
+  "message": "10.50.0.60:5000 - \"GET /api/function/x HTTP/1.1\" 200 OK",
+  "raw": null
+ },
+ {
+  "input": "E1119 06:00:06.123456       1 reflector.go:138] failed to watch *v1.Pod",
+  "level": "ERROR",
+  "logger": "reflector.go:138",
+  "thread": null,
+  "message": "failed to watch *v1.Pod",
+  "raw": null
+ },
+ {
+  "input": "[ERROR] plugin/errors: 2 www.googleapis.com. A: read udp 10.42.0.5:4000->8.8.8.8:53: i/o timeout",
+  "level": "ERROR",
+  "logger": null,
+  "thread": null,
+  "message": "plugin/errors: 2 www.googleapis.com. A: read udp 10.42.0.5:4000->8.8.8.8:53: i/o timeout",
+  "raw": null
+ },
+ {
+  "input": "cpu,host=worker-node usage_idle=99.1 1763532000000000000",
+  "level": null,
+  "logger": "influx-metric",
+  "thread": null,
+  "message": "cpu,host=worker-node usage_idle=99.1 1763532000000000000",
+  "raw": null
+ },
+ {
+  "input": "time=\"2026-11-19T06:00:07Z\" level=warning msg=\"probe failed\" component=speaker",
+  "level": "WARNING",
+  "logger": null,
+  "thread": null,
+  "message": "probe failed",
+  "raw": "time=\"2026-11-19T06:00:07Z\" level=warning msg=\"probe failed\" component=speaker"
+ },
+ {
+  "input": "{\"t\":{\"$date\":\"2026-11-19T06:00:08.000+00:00\"},\"s\":\"E\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"conn1\",\"msg\":\"socket error\",\"attr\":{\"remote\":\"10.42.0.9:1234\"}}",
+  "level": "ERROR",
+  "logger": "NETWORK",
+  "thread": "conn1",
+  "message": "socket error {\"remote\":\"10.42.0.9:1234\"}",
+  "raw": null
+ },
+ {
+  "input": "{\"kind\":\"Event\",\"type\":\"Warning\",\"reason\":\"Unhealthy\",\"involvedObject\":{\"kind\":\"Pod\",\"namespace\":\"metallb-system\",\"name\":\"speaker-x\"},\"message\":\"Liveness probe failed\",\"count\":3}",
+  "level": "WARNING",
+  "logger": "k8s-event",
+  "thread": null,
+  "message": "Pod/metallb-system/speaker-x Unhealthy: Liveness probe failed (x3)",
+  "raw": "{\"kind\":\"Event\",\"type\":\"Warning\",\"reason\":\"Unhealthy\",\"involvedObject\":{\"kind\":\"Pod\",\"namespace\":\"metallb-system\",\"name\":\"speaker-x\"},\"message\":\"Liveness probe failed\",\"count\":3}"
+ },
+ {
+  "input": "{\"level\":\"error\",\"appId\":\"alert-manager\",\"edgeSystemId\":\"prisma-210-1000\",\"message\":\"cannot reach edge\"}",
+  "level": "ERROR",
+  "logger": "alert-manager",
+  "thread": null,
+  "message": "cannot reach edge",
+  "raw": "{\"level\":\"error\",\"appId\":\"alert-manager\",\"edgeSystemId\":\"prisma-210-1000\",\"message\":\"cannot reach edge\"}"
+ },
+ {
+  "input": "{\"level\":50,\"msg\":\"boom\",\"logger\":\"socket-manager\"}",
+  "level": "ERROR",
+  "logger": "socket-manager",
+  "thread": null,
+  "message": "boom",
+  "raw": "{\"level\":50,\"msg\":\"boom\",\"logger\":\"socket-manager\"}"
+ },
+ {
+  "input": "{\"level\":\"info\",\"log\":{\"logger\":\"x\"},\"message\":{\"nested\":true}}",
+  "level": "INFO",
+  "logger": null,
+  "thread": null,
+  "message": "{\"nested\":true}",
+  "raw": "{\"level\":\"info\",\"log\":{\"logger\":\"x\"},\"message\":{\"nested\":true}}"
+ },
+ {
+  "input": "just some text with no known format",
+  "level": null,
+  "logger": null,
+  "thread": null,
+  "message": "just some text with no known format",
+  "raw": null
+ }
+]

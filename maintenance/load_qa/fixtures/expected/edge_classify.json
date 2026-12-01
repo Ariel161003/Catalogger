@@ -1,0 +1,204 @@
+[
+ {
+  "input": "prisma_logs/collector_11.63.11995.log",
+  "kind": "pz",
+  "component": "collector",
+  "opts": {},
+  "component_of": [
+   "collector",
+   "11.63.11995"
+  ]
+ },
+ {
+  "input": "prisma_logs/forwarder_analyser_11.63.11995.2026-11-19.log",
+  "kind": "pz",
+  "component": "forwarder_analyser",
+  "opts": {},
+  "component_of": [
+   "forwarder_analyser",
+   "11.63.11995"
+  ]
+ },
+ {
+  "input": "prisma_logs/logs_from_bit_test_11.63.11995.2026-11-16/bit_test_11.63.11995.2026-11-16.log",
+  "kind": "pz",
+  "component": "bit_test",
+  "opts": {},
+  "component_of": [
+   "bit_test",
+   "11.63.11995"
+  ]
+ },
+ {
+  "input": "prisma_logs/supervisor_11.63.11995.log",
+  "kind": "pz",
+  "component": "supervisor",
+  "opts": {
+   "split_embedded": true
+  },
+  "component_of": [
+   "supervisor",
+   "11.63.11995"
+  ]
+ },
+ {
+  "input": "prisma_logs/preprocessor/preprocessor_21-11-2026.log",
+  "kind": "preprocessor",
+  "component": "preprocessor",
+  "opts": {},
+  "component_of": [
+   "preprocessor",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/rabbit.log",
+  "kind": "rabbit",
+  "component": "rabbitmq",
+  "opts": {},
+  "component_of": [
+   "rabbit",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/rabbit_management.log/access.log.2026_11_22_09",
+  "kind": "access",
+  "component": "rabbit_management",
+  "opts": {},
+  "component_of": [
+   "access.log.2026_11_22_09",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/backoffice_v2_nginx_access.log",
+  "kind": "access",
+  "component": "backoffice_v2_nginx",
+  "opts": {},
+  "component_of": [
+   "backoffice_v2_nginx_access",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/mongod.log",
+  "kind": "mongod",
+  "component": "mongod",
+  "opts": {},
+  "component_of": [
+   "mongod",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/telegraf.log",
+  "kind": "telegraf",
+  "component": "telegraf",
+  "opts": {},
+  "component_of": [
+   "telegraf",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/deployment/deployment_11.63.11995.log",
+  "kind": "pz",
+  "component": "deployment",
+  "opts": {},
+  "component_of": [
+   "deployment",
+   "11.63.11995"
+  ]
+ },
+ {
+  "input": "prisma_logs/deployment/command_logs/step1.txt",
+  "kind": "config",
+  "component": null,
+  "opts": {},
+  "component_of": [
+   "step1.txt",
+   null
+  ]
+ },
+ {
+  "input": "log_extraction.log",
+  "kind": "pz",
+  "component": "log_extraction",
+  "opts": {},
+  "component_of": [
+   "log_extraction",
+   null
+  ]
+ },
+ {
+  "input": "event_viewer_logs/PZEventLogs.csv",
+  "kind": "winevents",
+  "component": "pzeventlogs",
+  "opts": {},
+  "component_of": [
+   "PZEventLogs.csv",
+   null
+  ]
+ },
+ {
+  "input": "system_config/prisma-210-1064_effective_params.yaml",
+  "kind": "config",
+  "component": null,
+  "opts": {},
+  "component_of": [
+   "prisma-210-1064_effective_params.yaml",
+   null
+  ]
+ },
+ {
+  "input": "metrics/metrics_2026-11-20.zst",
+  "kind": "skip",
+  "component": "metrics",
+  "opts": {},
+  "component_of": [
+   "metrics.zst",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/backoffice_v2_nginx_error.log",
+  "kind": "pz",
+  "component": "backoffice_v2_nginx_error",
+  "opts": {},
+  "component_of": [
+   "backoffice_v2_nginx_error",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/w32tm.log",
+  "kind": "pz",
+  "component": "w32tm",
+  "opts": {},
+  "component_of": [
+   "w32tm",
+   null
+  ]
+ },
+ {
+  "input": "something/unknown.bin",
+  "kind": "skip",
+  "component": "unknown",
+  "opts": {},
+  "component_of": [
+   "unknown.bin",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/",
+  "kind": "skip",
+  "component": "dir",
+  "opts": {},
+  "component_of": [
+   "",
+   null
+  ]
+ }
+]

@@ -1,0 +1,4 @@
+2026-11-19T06:00:09.123456+00:00 worker-node k3s[1234]: E1119 06:00:09.123456    1234 pod_workers.go:965] Error syncing pod
+2026-11-19T06:00:10+00:00 master-node uvicorn[55]: INFO:     10.50.0.60:5000 - "GET /api/proxy/x HTTP/1.1" 200 OK
+2026-11-19T06:00:11Z worker-node sshd[77]: Accepted publickey for ubuntu from 10.50.0.60
+not a syslog line

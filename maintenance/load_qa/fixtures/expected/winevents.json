@@ -1,0 +1,47 @@
+[
+ {
+  "source": "int",
+  "host": "prisma-210-1064",
+  "component": "PZEventLogs",
+  "file": "winevents.csv",
+  "line_no": 1,
+  "ts": "2026-11-19 12:14:40",
+  "tz": "Asia/Jerusalem",
+  "level": "Warning",
+  "event_id": 37,
+  "record_id": 9001,
+  "provider": "Microsoft-Windows-Time-Service",
+  "log_name": "System",
+  "message": "The time service has not synchronized the system time for the last 86400 seconds"
+ },
+ {
+  "source": "int",
+  "host": "prisma-210-1064",
+  "component": "PZEventLogs",
+  "file": "winevents.csv",
+  "line_no": 2,
+  "ts": "2026-11-19 01:02:03",
+  "tz": "Asia/Jerusalem",
+  "level": "Error",
+  "event_id": 1000,
+  "record_id": 9002,
+  "provider": "PZ-supervisor",
+  "log_name": "PZ-supervisor",
+  "message": "amqp_queue_declare [passive] failed\nsecond line of message"
+ },
+ {
+  "source": "int",
+  "host": "prisma-210-1064",
+  "component": "PZEventLogs",
+  "file": "winevents.csv",
+  "line_no": 3,
+  "ts": null,
+  "tz": "Asia/Jerusalem",
+  "level": "Information",
+  "event_id": null,
+  "record_id": null,
+  "provider": "Prov",
+  "log_name": "Application",
+  "message": "bad id and date"
+ }
+]

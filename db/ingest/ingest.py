@@ -1,0 +1,879 @@
+"""Build the log-analysis DuckDB database.
+
+Stage 1 (parallel): every log file / zip member is parsed by one worker into
+Parquet files under <staging>/<table>/.
+Stage 2: DuckDB loads the Parquet into tables, normalises timestamps to UTC,
+and loads the side data (alerts CSV, prp2 recording metadata, config files).
+
+Usage:
+    python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch]
+    python db/ingest/ingest.py --build-only    # rebuild tables from db/data/staging, no re-parse
+    python db/ingest/ingest.py --sql-only      # only re-apply db/views.sql + db/derived.sql
+Default DB: db/data/logs.duckdb (staging next to it).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import time
+import traceback
+import zipfile
+from dataclasses import dataclass, field
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parsers import EDGE_TZ, PARSERS, TABLE_OF, redact  # noqa: E402
+import incremental  # noqa: E402
+
+# ------------------------------------------------------------------ sources
+EDGE_SOURCES = {
+    # folder: (source label, fallback hostname). The real hostname is read from the zip itself
+    # (system_config/<host>_effective_params.yaml), so other systems load under their own names.
+    "Ana": ("ana", "analyzer-210-1064"),
+    "Int": ("int", "prisma-210-1064"),
+}
+EFFECTIVE_PARAMS = re.compile(r"(?:^|/)system_config/([\w.-]+?)_effective_params\.ya?ml$")
+SYSTEM_OF_HOST = re.compile(r"^(?:prisma|analyzer)-\d+-(\d+)$")   # prisma-210-1064 -> 1064
+# an edge export: "extracted_logs_<from>_<to>" as .zip or as an unzipped folder, optionally prefixed with
+# its machine ("Ana-extracted_logs_...", "INT_extracted_logs_...")
+EXPORT_NAME = re.compile(r"extracted_logs", re.I)
+EDGE_PREFIX = re.compile(r"^(ana(?:ly[sz]er)?|int(?:errogator)?)(?![a-z])[-_ .]*", re.I)
+SWITCH_DIR = "SW-logs"
+
+SCHEMAS = {
+    "events": pa.schema([
+        ("system", pa.string()), ("source", pa.string()), ("host", pa.string()), ("component", pa.string()),
+        ("file", pa.string()), ("line_no", pa.int64()), ("ts", pa.timestamp("ms")), ("tz", pa.string()),
+        ("level", pa.string()), ("thread", pa.string()), ("logger", pa.string()),
+        ("message", pa.string()), ("tag", pa.string()), ("pid", pa.int64()),
+        ("repeat_count", pa.int32()), ("ts_inferred", pa.bool_()), ("extra", pa.string()),
+    ]),
+    "http_access": pa.schema([
+        ("system", pa.string()), ("source", pa.string()), ("host", pa.string()), ("component", pa.string()),
+        ("file", pa.string()), ("line_no", pa.int64()), ("ts", pa.timestamp("ms")), ("tz", pa.string()),
+        ("client_ip", pa.string()), ("user", pa.string()), ("method", pa.string()), ("path", pa.string()),
+        ("protocol", pa.string()), ("status", pa.int32()), ("bytes", pa.int64()),
+        ("referer", pa.string()), ("user_agent", pa.string()),
+    ]),
+    "win_events": pa.schema([
+        ("system", pa.string()), ("source", pa.string()), ("host", pa.string()), ("component", pa.string()),
+        ("file", pa.string()), ("line_no", pa.int64()), ("ts", pa.timestamp("ms")), ("tz", pa.string()),
+        ("level", pa.string()), ("event_id", pa.int64()), ("record_id", pa.int64()),
+        ("provider", pa.string()), ("log_name", pa.string()), ("message", pa.string()),
+    ]),
+}
+
+_VER = re.compile(r"_(\d+\.\d+\.\d+)")
+_DATE = re.compile(r"[._-]?\d{4}-\d\d-\d\d(?:_\d\d-\d\d-\d\d)?|[._-]?\d\d-\d\d-\d{4}")
+
+
+def component_of(name: str) -> tuple[str, str | None]:
+    """forwarder_analyser_11.63.11995.2026-11-19.log -> ('forwarder_analyser', '11.63.11995')"""
+    base = name.rsplit("/", 1)[-1]
+    ver = _VER.search(base)
+    c = _VER.sub("", base)
+    c = re.sub(r"\.log(\.\d+)?$", "", c)
+    c = _DATE.sub("", c)
+    c = c.strip("._-")
+    return c or base, ver[1] if ver else None
+
+
+def classify(member: str):
+    """Return (parser_kind, component, opts) or ('config', ..) or ('skip', reason)."""
+    m = member.replace("\\", "/")
+    low = m.lower()
+    base = low.rsplit("/", 1)[-1]
+    if m.endswith("/"):
+        return ("skip", "dir", {})
+    if "/metrics/" in low or base.endswith(".zst"):
+        return ("skip", "metrics", {})
+    if low.startswith("event_viewer_logs/") and base.endswith(".csv"):
+        return ("winevents", base[:-4], {})
+    if low.startswith("system_config/") or "/autocfg_logs/" in low or base.endswith((".yaml", ".yml", ".json")):
+        return ("config", None, {})
+    if "rabbit_management.log/" in low or base.startswith("access.log"):
+        return ("access", "rabbit_management", {})
+    if "nginx_access" in base:
+        return ("access", "backoffice_v2_nginx", {})
+    if base.startswith("mongod"):
+        return ("mongod", "mongod", {})
+    if base.startswith("rabbit.log"):
+        return ("rabbit", "rabbitmq", {})
+    if base.startswith("telegraf"):
+        return ("telegraf", "telegraf", {})
+    if base.startswith("supervisor"):
+        return ("pz", "supervisor", {"split_embedded": True})
+    if "/preprocessor/" in low or base.startswith("preprocessor"):
+        return ("preprocessor", "preprocessor", {})
+    if "/deployment/command_logs/" in low:      # one small output file per install step
+        return ("config", None, {})
+    if "/deployment/" in low and base.startswith("deployment"):
+        return ("pz", "deployment", {})
+    if base == "log_extraction.log":
+        return ("pz", "log_extraction", {})
+    if low.startswith("prisma_logs/") and (".log" in base):
+        c, _ = component_of(base)
+        return ("pz", c, {})
+    return ("skip", "unknown", {})
+
+
+# ------------------------------------------------------------------ worker
+def _open_lines(task):
+    if task["zip"]:
+        zf = zipfile.ZipFile(task["zip"])
+        fh = zf.open(task["member"])
+        return zf, io.TextIOWrapper(fh, encoding="utf-8", errors="replace", newline="")
+    fh = open(task["path"], "r", encoding="utf-8", errors="replace", newline="")
+    return None, fh
+
+
+def run_task(task):
+    t0 = time.time()
+    kind = task["kind"]
+    table = TABLE_OF[kind]
+    schema = SCHEMAS[table]
+    names = schema.names
+    out_dir = Path(task["staging"]) / table
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{task['id']}.parquet"
+    tmp_path = out_path.with_suffix(".tmp")
+    ctx = {"source": task["source"], "host": task["host"], "component": task["component"],
+           "file": task["file"], "switch_tz": task.get("switch_tz", "UTC")} | task.get("opts", {})
+    zf, fh = _open_lines(task)
+    writer = None
+    rows = 0
+    cols = {k: [] for k in names}
+    try:
+        lines = fh if kind != "winevents" else fh  # csv module handles multi-line quoting itself
+        system = task["system"]
+        for rec in PARSERS[kind](lines, ctx):
+            for k in names:
+                cols[k].append(system if k == "system" else rec.get(k))
+            rows += 1
+            if len(cols["file"]) >= 200_000:
+                batch = pa.record_batch([pa.array(cols[k], type=schema.field(k).type) for k in names], schema=schema)
+                writer = writer or pq.ParquetWriter(tmp_path, schema, compression="zstd")
+                writer.write_batch(batch)
+                cols = {k: [] for k in names}
+        if cols["file"] or writer is None:
+            batch = pa.record_batch([pa.array(cols[k], type=schema.field(k).type) for k in names], schema=schema)
+            writer = writer or pq.ParquetWriter(tmp_path, schema, compression="zstd")
+            writer.write_batch(batch)
+        writer.close()
+        os.replace(tmp_path, out_path)
+    finally:
+        fh.close()
+        if zf:
+            zf.close()
+    return {"id": task["id"], "table": table, "rows": rows, "secs": round(time.time() - t0, 1)}
+
+
+# ------------------------------------------------------------------ database connection
+def _total_ram_bytes() -> int | None:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = MS()
+            m.dwLength = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+            return int(m.ullTotalPhys)
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def open_db(path: Path):
+    """Writable connection with a memory cap: a rebuild of ~90M lines otherwise takes as much RAM as it can
+    (87 GB seen), which can starve the PC. Above the cap DuckDB spills to db/data/tmp on disk."""
+    import duckdb
+    con = duckdb.connect(str(path))
+    share = float(_CFG.get("ingest", {}).get("memory_share", 0.5))
+    ram = _total_ram_bytes()
+    if ram:
+        con.execute(f"SET memory_limit = '{max(2, int(ram * share / 2**30))}GB'")
+    tmp = Path(path).parent / "tmp"
+    tmp.mkdir(exist_ok=True)
+    con.execute(f"SET temp_directory = '{tmp.as_posix()}'")
+    return con
+
+
+# ------------------------------------------------------------------ progress
+def progress(stage: str, pct: float, label: str = "", **extra):
+    """One machine-readable line per step: `@progress {"stage": ..., "pct": ..., ...}`.
+    The web server reads these for the Data tab's progress bar and keeps them out of the log it shows."""
+    print("@progress " + json.dumps({"stage": stage, "pct": round(pct, 1), "label": label, **extra}), flush=True)
+
+
+# ------------------------------------------------------------------ planning
+def tid(*parts):
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+
+
+class Container:
+    """One edge log export: a zip, or the same export already unzipped into a folder."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.is_zip = path.is_file()
+        self._members = None
+        self.host = None          # from system_config/<host>_effective_params.yaml
+        self.folder = self.source = None
+
+    def members(self) -> list[tuple[str, int]]:
+        if self._members is None:
+            if self.is_zip:
+                with zipfile.ZipFile(self.path) as zf:
+                    self._members = [(i.filename, i.file_size) for i in zf.infolist()]
+            else:
+                self._members = [(f.relative_to(self.path).as_posix(), f.stat().st_size)
+                                 for f in sorted(self.path.rglob("*")) if f.is_file()]
+        return self._members
+
+    def read(self, member: str) -> bytes:
+        if self.is_zip:
+            with zipfile.ZipFile(self.path) as zf:
+                return zf.read(member)
+        return (self.path / member).read_bytes()
+
+    @property
+    def key(self) -> str:
+        # "Ana-extracted_logs_X" (unzipped, anywhere) and "Ana/extracted_logs_X.zip" are the same export: same
+        # key -> same staging file ids, so an export is never loaded twice
+        stem = self.path.name[:-4] if self.is_zip else self.path.name
+        return f"{self.folder}/{EDGE_PREFIX.sub('', stem)}.zip"
+
+    def identify(self) -> bool:
+        """Ana or Int? From the machine name in system_config (analyzer-... / prisma-...), else from the
+        export's own name or its parent folder's name."""
+        for name, _ in self.members():
+            m = EFFECTIVE_PARAMS.search(name.replace("\\", "/"))
+            if m:
+                self.host = m[1]
+                break
+        hint = (self.host or "") + " " + self.path.name + " " + self.path.parent.name
+        h = hint.lower()
+        if self.host and self.host.lower().startswith("analyzer") or (not self.host and re.search(r"(^|[^a-z])ana", h)):
+            self.folder, self.source = "Ana", "ana"
+        elif self.host and self.host.lower().startswith("prisma") or (not self.host and re.search(r"(^|[^a-z])int", h)):
+            self.folder, self.source = "Int", "int"
+        return self.source is not None
+
+
+@dataclass
+class Found:
+    """Everything the loader recognised under a folder."""
+    exports: list = field(default_factory=list)       # Container
+    switch_logs: list = field(default_factory=list)   # Path (PuTTY captures)
+    alerts: list = field(default_factory=list)        # Path (pulse alert CSV exports)
+    hm: list = field(default_factory=list)            # Path (folders of prp2 recordings)
+    be_snapshots: list = field(default_factory=list)  # Path (Elasticsearch snapshot repos: need be_export.py)
+    skipped: list = field(default_factory=list)       # Path (not recognised)
+
+
+def _is_export_dir(d: Path) -> bool:
+    try:
+        names = {p.name.lower() for p in d.iterdir()}
+    except OSError:
+        return False
+    return "prisma_logs" in names and ("system_config" in names or "event_viewer_logs" in names)
+
+
+def _is_export_zip(f: Path) -> bool:
+    try:
+        with zipfile.ZipFile(f) as zf:
+            return any(n.replace("\\", "/").lstrip("/").lower().startswith(("prisma_logs/", "system_config/"))
+                       for n in zf.namelist()[:5000])
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _is_putty_capture(f: Path) -> bool:
+    try:
+        with open(f, "rb") as fh:
+            return b"PuTTY log" in fh.read(400)
+    except OSError:
+        return False
+
+
+_PUTTY_START = re.compile(r"PuTTY log (\d{4})\.(\d\d)\.(\d\d) (\d\d:\d\d:\d\d)")
+
+
+def switch_capture(p: Path) -> tuple[str, str, str | None]:
+    """(file key, switch address, capture start 'YYYY-MM-DD HH:MM:SS' in the operator PC's time) of a PuTTY capture.
+    The key holds the capture date, so captures of different days with the same file name (50.0.0.250) are
+    different files, and the same capture loaded again (another copy, another path) is the same one."""
+    start = None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            if (h := _PUTTY_START.search(fh.readline())):
+                start = f"{h[1]}-{h[2]}-{h[3]} {h[4]}"
+    except OSError:
+        pass
+    addr = re.sub(r"\.(log|txt)$", "", p.name, flags=re.I)      # "50.0.0.250.log" / "50.0.0.250" -> 50.0.0.250
+    key = f"{SWITCH_DIR}/{start[:10]}/{p.name}" if start else f"{SWITCH_DIR}/{p.name}"
+    return key, addr, start
+
+
+def discover(root: Path, max_depth: int = 6) -> Found:
+    """Walk `root` (sub-folders too) and sort what is there by what it contains, not by its name:
+    edge exports (zip or unzipped, any name), switch PuTTY captures, pulse alert CSVs, HM recordings,
+    BE Elasticsearch snapshots. Exports are not descended into."""
+    found = Found()
+    seen_keys: dict[str, Container] = {}
+
+    def walk(d: Path, depth: int):
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            found.skipped.append(d)
+            return
+        for p in entries:
+            consider(p, depth)
+
+    def consider(p: Path, depth: int):
+        """What one folder or file is; folders that are nothing in particular are searched."""
+        low = p.name.lower()
+        if p.is_dir():
+            if _is_export_dir(p):
+                add_export(p)
+            elif (p / "index.latest").exists() or any(p.glob("index-*")) and (p / "indices").is_dir():
+                found.be_snapshots.append(p)
+            elif low == "hm" or any(p.glob("*/*-info.json")) and any(p.glob("*/*.prp2")):
+                found.hm.append(p)
+            elif depth < max_depth:
+                walk(p, depth + 1)
+            else:
+                found.skipped.append(p)
+        elif low.endswith(".zip"):
+            if _is_export_zip(p):
+                add_export(p)
+            else:
+                found.skipped.append(p)
+        elif low.endswith(".csv") and "alert" in low:
+            found.alerts.append(p)
+        elif _is_putty_capture(p):            # any name: 50.0.0.250, 50.0.0.250.log, ...
+            found.switch_logs.append(p)
+        else:
+            found.skipped.append(p)
+
+    def add_export(p: Path):
+        c = Container(p)
+        if not c.identify():
+            print(f"WARNING: {p} looks like an edge export but its machine (Ana / Int) is unknown; skipped", flush=True)
+            found.skipped.append(p)
+            return
+        prev = seen_keys.get(c.key)
+        if prev is None or (c.is_zip and not prev.is_zip):     # same export zipped and unzipped: read it once
+            seen_keys[c.key] = c
+
+    # the chosen path itself may already be the thing: an unzipped export (prisma_logs/ + system_config/
+    # directly inside), a BE snapshot, a recordings folder, or a single file (export zip, switch capture)
+    if root.exists():
+        consider(root, -1)
+    found.exports = list(seen_keys.values())
+    return found
+
+
+def detect_system(found: Found, forced: str | None) -> str | None:
+    """System number from the edge machine names (prisma-210-1115 -> 1115)."""
+    if forced:
+        return str(forced)
+    systems = {}
+    for c in found.exports:
+        m = SYSTEM_OF_HOST.match(c.host or "")
+        if m:
+            systems.setdefault(m[1], []).append(c.path)
+    if len(systems) > 1:
+        detail = "; ".join(f"{s}: {', '.join(str(p) for p in ps)}" for s, ps in sorted(systems.items()))
+        raise SystemExit(f"ERROR: this folder holds logs of several systems ({detail}). "
+                         f"Load each system's folder separately, or pass --system.")
+    return next(iter(systems), None)
+
+
+def plan(found: Found, staging: Path, only: set[str], switch_tz: str, system: str):
+    tasks, configs, manifest = [], [], []
+    for c in found.exports:
+        if c.source not in only:
+            continue
+        host = c.host or EDGE_SOURCES[c.folder][1]
+        source = c.source
+        for member, size in c.members():
+            kind, comp, opts = classify(member)
+            manifest.append({"system": system, "source": source, "host": host, "container": str(c.path),
+                             "file": member, "size": size, "kind": kind, "component": comp})
+            if kind == "skip":
+                continue
+            if kind == "config":
+                configs.append((system, source, host, c, member))
+                continue
+            # id from source/host/export name/member (not the absolute path), so the same export read from
+            # F:, from the share, or unzipped maps to the same staging file instead of being loaded twice
+            tasks.append({"id": tid(source, host, c.key, member),
+                          "zip": str(c.path) if c.is_zip else None, "member": member if c.is_zip else None,
+                          "path": None if c.is_zip else str(c.path / member),
+                          "kind": kind, "component": comp, "opts": opts,
+                          "source": source, "host": host, "file": member, "system": system,
+                          "staging": str(staging), "size": size})
+    if "switch" in only:
+        for p in found.switch_logs:
+            key, ip, _ = switch_capture(p)
+            manifest.append({"system": system, "source": "switch", "host": ip, "container": str(p.parent),
+                             "file": p.name, "size": p.stat().st_size, "kind": "juniper", "component": "junos"})
+            # switch names (AMI, RAM, ...) are not unique across systems, so the system is part of the id
+            tasks.append({"id": tid("switch", system, ip, key), "zip": None, "system": system,
+                          "member": None, "path": str(p), "kind": "juniper",
+                          "component": "junos", "opts": {"mgmt_ip": ip}, "source": "switch", "host": ip,
+                          "file": key, "staging": str(staging), "size": p.stat().st_size,
+                          "switch_tz": switch_tz})
+    # largest first, so the long tail finishes early
+    tasks.sort(key=lambda t: -t["size"])
+    return tasks, configs, manifest
+
+
+def report(found: Found, root: Path):
+    rel = lambda p: str(p.relative_to(root)) if p != root else "."
+    for c in found.exports:
+        print(f"  edge export  {c.source:3s} {c.host or '?':20s} {rel(c.path)} ({'zip' if c.is_zip else 'folder'})", flush=True)
+    for p in found.switch_logs:
+        print(f"  switch log   {rel(p)}", flush=True)
+    for p in found.alerts:
+        print(f"  alerts csv   {rel(p)}", flush=True)
+    for p in found.hm:
+        print(f"  recordings   {rel(p)}", flush=True)
+    for p in found.be_snapshots:
+        print(f"  BE snapshot  {rel(p)}  -> not loaded automatically: restore it in Elasticsearch and run "
+              f"db/ingest/be_export.py --system <n> (see docs)", flush=True)
+    if found.skipped:
+        shown = ", ".join(rel(p) for p in found.skipped[:15])
+        print(f"  not recognised ({len(found.skipped)}): {shown}{' ...' if len(found.skipped) > 15 else ''}", flush=True)
+
+
+# ------------------------------------------------------------------ build
+def build(db_path: Path, staging: Path, root: Path, configs, manifest, only, system: str | None, default_system: str,
+          found: "Found | None" = None, full: bool = False):
+    """Build the tables. By default only the newly parsed files are added (incremental.py): seconds instead of a
+    full rebuild. `full` (or a database that can't be updated in place) rebuilds events / http_access /
+    win_events from all of staging and every summary table;
+    the per-folder side tables (source_files, config_files, prp2, switch_captures) add to what earlier loads
+    put there: a file / config / recording / capture seen again replaces its own rows, everything else stays
+    (so a folder with only switch captures doesn't wipe the edge files of an earlier load). alerts are
+    replaced per system. Other systems' rows are never touched."""
+    import duckdb
+    con = open_db(db_path)
+    con.execute("SET preserve_insertion_order=false")
+    ensure_system_columns(con, default_system)
+    sg = staging.as_posix()
+
+    def has(table):
+        return any((staging / table).glob("*.parquet"))
+
+    def staged(table):
+        """FROM clause + system expression for a staging table (old staging files have no system column)."""
+        src = f"read_parquet('{sg}/{table}/*.parquet', union_by_name=true)"
+        cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
+        sysx = f"coalesce(system, '{default_system}')" if "system" in cols else f"'{default_system}'"
+        excl = "system, ts, tz" if "system" in cols else "ts, tz"
+        return src, sysx, excl
+
+    utc = "CASE WHEN tz = 'UTC' THEN ts ELSE timezone('UTC', timezone(tz, ts)) END"
+    inc = None if full else incremental.plan(con, staging)
+    affected = []
+    if inc is not None:
+        print("adding only the newly parsed files (incremental; Rebuild everything does a full rebuild) ...", flush=True)
+        progress("build", 2, "Adding the new files to the database")
+        for tbl in incremental.TABLES:
+            if tbl in inc:
+                affected += incremental.append(con, tbl, inc[tbl], default_system, utc)
+        if not inc:
+            print("  nothing new: every parsed file is already in the database", flush=True)
+    if inc is None and has("events"):
+        print("building events ...", flush=True)
+        progress("build", 2, "Reading all parsed files into the events table")
+        src, sysx, excl = staged("events")
+        con.execute(f"""
+            CREATE OR REPLACE TABLE events AS
+            WITH raw AS (
+                SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_logged, tz AS ts_logged_tz, {utc} AS ts_utc
+                FROM {src}
+            ),
+            -- switch captures contain the same messages several times (repeated `show log` dumps)
+            sw AS (
+                SELECT * EXCLUDE (rn) FROM (
+                    SELECT *, row_number() OVER (PARTITION BY system, host, ts_logged, logger, pid, tag, message, repeat_count
+                                                 ORDER BY file, line_no) AS rn
+                    FROM raw WHERE source = 'switch') WHERE rn = 1
+            )
+            SELECT * FROM raw WHERE source <> 'switch'
+            UNION ALL BY NAME SELECT * FROM sw
+            ORDER BY ts_utc
+        """)
+    if inc is None and has("http_access"):
+        print("building http_access ...", flush=True)
+        progress("build", 30, "Web access logs")
+        src, sysx, excl = staged("http_access")
+        con.execute(f"""CREATE OR REPLACE TABLE http_access AS
+            SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_utc FROM {src} ORDER BY ts_utc""")
+    if inc is None and has("win_events"):
+        print("building win_events ...", flush=True)
+        progress("build", 32, "Windows event logs")
+        src, sysx, excl = staged("win_events")
+        con.execute(f"""CREATE OR REPLACE TABLE win_events AS
+            SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_logged, {utc} AS ts_utc
+            FROM {src} ORDER BY ts_utc""")
+
+    progress("build", 34, "Clock corrections")
+    # hosts & clock corrections (per system: switch names repeat across systems)
+    if inc is None:
+        con.execute("""CREATE OR REPLACE TABLE host_clock (system VARCHAR, host VARCHAR, role VARCHAR,
+                       skew_seconds DOUBLE DEFAULT 0, note VARCHAR, PRIMARY KEY (system, host))""")
+        con.execute("INSERT OR REPLACE INTO host_clock (system, host, role, skew_seconds, note) "
+                    "SELECT DISTINCT system, host, source, 0, NULL FROM events")
+        old_skew = {}
+    else:   # keep every correction; new hosts get a row; remember the old values to see what changes
+        old_skew = {(r[0], r[1]): r[2] for r in con.execute("SELECT system, host, skew_seconds FROM host_clock").fetchall()}
+        new_hosts = sorted({(a[0], a[1]) for a in affected} - set(old_skew))
+        for sys_, host in new_hosts:
+            con.execute("INSERT OR IGNORE INTO host_clock (system, host, role, skew_seconds, note) "
+                        "SELECT system, host, any_value(source), 0, NULL FROM events WHERE system = ? AND host = ? "
+                        "GROUP BY system, host", [sys_, host])
+    # Switch clock skew estimate, per capture, from the most recent capture of each switch:
+    #   * best: "Current time" from show system uptime (the switch's clock, read during the capture)
+    #   * else: the last line of the LIVE log (show log messages), written just before the capture started.
+    #     Dumps of rotated files (show log messages.0.gz ...) end days earlier and are not used.
+    # Lines parsed before commands were recorded (no "command" in extra) count as live, as before.
+    caps = []
+    found = found or Found()
+    for p in found.switch_logs if "switch" in only and system else []:
+        key, _, start = switch_capture(p)
+        if start:
+            caps.append((system, key, start))
+    con.execute("CREATE TABLE IF NOT EXISTS switch_captures (system VARCHAR, file VARCHAR, capture_local TIMESTAMP)")
+    if caps:   # captures of earlier loads are kept: their lines are still in the database
+        con.executemany("DELETE FROM switch_captures WHERE system = ? AND file = ?", [c[:2] for c in caps])
+        con.executemany("INSERT INTO switch_captures (system, file, capture_local) VALUES (?, ?, ?)", caps)
+    con.execute(f"""
+        UPDATE host_clock h SET skew_seconds = -s.skew, note = s.note FROM (
+            WITH per_cap AS (
+                SELECT e.system, e.host, c.file, any_value(c.capture_local) AS cap_local,
+                       max(e.ts_utc) FILTER (e.tag = 'SWITCH_CLOCK') AS clock_read,
+                       max(e.ts_utc) FILTER (coalesce(e.tag NOT IN ('SWITCH_CLOCK', 'SWITCH_BOOTED'), TRUE)
+                           AND coalesce(regexp_matches(json_extract_string(e.extra, '$.command'),
+                                                       '^sh\\w* +log +messages *(\\||$)'), TRUE)) AS last_live
+                FROM events e JOIN switch_captures c ON e.file = c.file AND e.system = c.system
+                WHERE e.source = 'switch' GROUP BY e.system, e.host, c.file),
+            best AS (
+                SELECT system, host,
+                       arg_max(epoch(coalesce(clock_read, last_live))
+                               - epoch(timezone('UTC', timezone('{EDGE_TZ}', cap_local))), cap_local) AS skew,
+                       arg_max(CASE WHEN clock_read IS NOT NULL THEN 'switch clock read with show system uptime'
+                                    ELSE 'last line of the live log' END, cap_local) AS how
+                FROM per_cap WHERE coalesce(clock_read, last_live) IS NOT NULL GROUP BY system, host)
+            SELECT system, host, skew,
+                   'ESTIMATE: switch clock ahead by ' || round(skew / 3600, 2) || ' h (' || how
+                   || ' vs PuTTY capture start, operator PC in {EDGE_TZ}). Lower bound; refine if a known event exists.' AS note
+            FROM best) s
+        WHERE h.host = s.host AND h.system = s.system""")
+
+    # NOTE: always name the columns in INSERTs. Databases from before systems existed got their `system`
+    # column added at the END (ensure_system_columns), so the column order differs between databases.
+    progress("build", 37, "File lists and config files")
+    # manifest of every file we saw (including skipped ones)
+    con.execute("""CREATE TABLE IF NOT EXISTS source_files (system VARCHAR, source VARCHAR, host VARCHAR, container VARCHAR,
+                   file VARCHAR, size BIGINT, kind VARCHAR, component VARCHAR)""")
+    con.execute("CREATE TABLE IF NOT EXISTS config_files (system VARCHAR, source VARCHAR, host VARCHAR, container VARCHAR, path VARCHAR, content VARCHAR)")
+    if not manifest or not system:   # root not reachable: keep what we have
+        print(f"WARNING: {root} not readable; keeping previous source_files/config_files/alerts/prp2 rows", flush=True)
+        configs = None
+    else:
+        # the list grows with every load (a folder with only switch captures must not wipe the edge files of an
+        # earlier load); a file seen again at the same place replaces its own row
+        con.executemany("DELETE FROM source_files WHERE system = ? AND container = ? AND file = ?",
+                        [(system, m["container"], m["file"]) for m in manifest])
+        con.executemany("INSERT INTO source_files (system, source, host, container, file, size, kind, component) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        [(system, m["source"], m["host"], m["container"], m["file"], m["size"], m["kind"], m["component"]) for m in manifest])
+
+    # config files as text (read everything first, so a vanished drive keeps the previous rows)
+    rows = [] if configs is not None else None
+    try:
+        for c_sys, source, host, container, member in configs or []:
+            data = container.read(member)
+            rows.append((c_sys, source, host, str(container.path), member, redact(data[:2_000_000].decode("utf-8", "replace"))))
+    except OSError as e:
+        print(f"WARNING: config files unreadable ({e}); keeping previous config_files rows", flush=True)
+        rows = None
+    if rows:   # replace the same config file of the same machine; other machines' / loads' configs stay
+        con.executemany("DELETE FROM config_files WHERE system = ? AND host = ? AND path = ?",
+                        sorted({(r[0], r[2], r[4]) for r in rows}))
+        if rows:
+            con.executemany("INSERT INTO config_files (system, source, host, container, path, content) VALUES (?,?,?,?,?,?)", rows)
+
+    def exists(t):
+        return con.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [t]).fetchall()[0][0] > 0
+
+    # pulse alerts export (Ana)
+    if "ana" in only and system and found.alerts:
+        csvs = "[" + ", ".join(f"'{c.as_posix()}'" for c in found.alerts) + "]"
+        print("building alerts ...", flush=True)
+        progress("build", 39, "Pulse alerts")
+        con.execute(f"""CREATE OR REPLACE TEMP TABLE new_alerts AS
+            SELECT * FROM read_csv({csvs}, header=true, all_varchar=true, null_padding=true, union_by_name=true)""")
+        cols = [r[0] for r in con.execute("DESCRIBE new_alerts").fetchall()]
+        ts_cols = [c for c in ("alert_time", "creation_time", "report_time", "consumed_at") if c in cols]
+        num_cols = [c for c in ("distance_m", "score", "time_interval_s", "perpendicular_distance_m",
+                                "birth_location_m", "velocity", "alert_delay") if c in cols]
+        sel = ", ".join([f"TRY_CAST(replace(replace({c},'T',' '),'Z','') AS TIMESTAMP) AS {c}" for c in ts_cols] +
+                        [f"TRY_CAST({c} AS DOUBLE) AS {c}" for c in num_cols])
+        con.execute(f"CREATE OR REPLACE TEMP TABLE new_alerts AS SELECT ? AS system, * REPLACE ({sel}) FROM new_alerts", [system])
+        if exists("alerts"):   # other systems' alerts stay; CSV columns may differ between exports
+            con.execute("CREATE OR REPLACE TABLE alerts AS SELECT * FROM alerts WHERE system <> ? UNION ALL BY NAME SELECT * FROM new_alerts", [system])
+        else:
+            con.execute("CREATE TABLE alerts AS SELECT * FROM new_alerts")
+
+    # prp2 recordings (heatmaps) metadata
+    con.execute("""CREATE TABLE IF NOT EXISTS prp2_recordings (system VARCHAR, uuid VARCHAR, layer_type VARCHAR, sw_version VARCHAR,
+                   start_time_utc TIMESTAMP, recording_timezone VARCHAR, cmd VARCHAR, n_files INT, total_bytes BIGINT,
+                   first_file VARCHAR, last_file VARCHAR, info_json JSON)""")
+    con.execute("CREATE TABLE IF NOT EXISTS prp2_files (system VARCHAR, uuid VARCHAR, file VARCHAR, ts_local TIMESTAMP, ts_utc TIMESTAMP, bytes BIGINT)")
+    if "ana" in only and system and found.hm:
+        print("building prp2 metadata ...", flush=True)
+        progress("build", 40, "Heatmap recordings")
+        files_rows, rec_rows = [], []
+        for d in sorted(p for hm in found.hm for p in hm.iterdir() if p.is_dir()):
+            info = next(d.glob("*-info.json"), None)
+            j = json.loads(info.read_text(encoding="utf-8")) if info else {}
+            parent = j.get("parent") or {}
+            prp = sorted(d.glob("*.prp2"))
+            for f in prp:
+                m = re.match(r"(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)", f.stem)
+                ts = f"{m[1]} {m[2]}:{m[3]}:{m[4]}.{m[5]}" if m else None
+                files_rows.append((system, d.name, f.name, ts, ts, f.stat().st_size))
+            rec_rows.append((system, d.name, j.get("layer_type"), j.get("sw_version"),
+                             (parent.get("start_time") or "").replace("T", " ")[:26] or None,
+                             parent.get("recording_timezone"), j.get("cmd"), len(prp),
+                             sum(f.stat().st_size for f in prp),
+                             prp[0].name if prp else None, prp[-1].name if prp else None, json.dumps(j)))
+        uuids = sorted({r[1] for r in rec_rows})   # recordings found again replace their rows; others stay
+        for u in uuids:
+            con.execute("DELETE FROM prp2_recordings WHERE system = ? AND uuid = ?", [system, u])
+            con.execute("DELETE FROM prp2_files WHERE system = ? AND uuid = ?", [system, u])
+        if rec_rows:
+            con.executemany("INSERT INTO prp2_recordings (system, uuid, layer_type, sw_version, start_time_utc, recording_timezone, "
+                             "cmd, n_files, total_bytes, first_file, last_file, info_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rec_rows)
+        if files_rows:
+            con.executemany("INSERT INTO prp2_files (system, uuid, file, ts_local, ts_utc, bytes) VALUES (?,?,?,?,?,?)", files_rows)
+        con.execute(f"UPDATE prp2_files SET ts_utc = timezone('UTC', timezone('{EDGE_TZ}', ts_local)) WHERE system = ?", [system])
+
+    if inc is None:
+        apply_sql(con, default_system, pct=(42, 75))
+        incremental.record_all(con, staging)      # from now on, loads of this system can be incremental
+    else:
+        # hosts whose clock correction changed (a newer switch capture): all their rows get the new time
+        new_skew = {(r[0], r[1]): r[2] for r in con.execute("SELECT system, host, skew_seconds FROM host_clock").fetchall()}
+        moved = sorted(k for k, v in new_skew.items() if k in old_skew and abs((v or 0) - (old_skew[k] or 0)) > 0.5)
+        for sys_, host in moved:
+            print(f"  clock correction of {host} changed: {old_skew[(sys_, host)] or 0:+.0f} s -> "
+                  f"{new_skew[(sys_, host)] or 0:+.0f} s, re-timing its lines", flush=True)
+        incremental.retime_hosts(con, moved)
+        progress("build", 45, "Updating the summary tables for the new data")
+        incremental.refresh_summaries(con, (DB_DIR / "derived.sql").read_text(encoding="utf-8"),
+                                      [(a[0], a[1], a[2], a[3]) for a in affected], set(moved))
+    progress("build", 96, "Saving the database")
+    con.execute("CHECKPOINT")
+    progress("build", 100, "Done")
+    for (t,) in con.execute("SELECT table_name FROM information_schema.tables WHERE table_type='BASE TABLE' ORDER BY 1").fetchall():
+        print(f"  {t:20s} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]:>14,}")
+    con.close()
+
+
+SYSTEM_TABLES = ["events", "http_access", "win_events", "host_clock", "switch_captures", "source_files",
+                 "config_files", "alerts", "prp2_recordings", "prp2_files"]
+
+
+def ensure_system_columns(con, default_system: str):
+    """Databases built before systems existed: add the `system` column and give old rows the default."""
+    for t in SYSTEM_TABLES:
+        cols = [r[0] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [t]).fetchall()]
+        if cols and "system" not in cols:
+            print(f"adding system column to {t} (existing rows -> {default_system}) ...", flush=True)
+            con.execute(f"ALTER TABLE {t} ADD COLUMN system VARCHAR")
+            con.execute(f"UPDATE {t} SET system = ?", [default_system])
+
+
+DB_DIR = Path(__file__).resolve().parent.parent          # <repo>/db
+PROJECT = DB_DIR.parent
+
+
+def _project_config() -> dict:
+    """[database] path and [ingest] default_root from the project's config.toml (if present)."""
+    import tomllib
+    f = Path(os.environ.get("PANDA_CONFIG", PROJECT / "config.toml"))
+    try:
+        with open(f, "rb") as fh:
+            return tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+_CFG = _project_config()
+# one database (and parse cache) per system: <folder>/<system>/logs.duckdb and <folder>/<system>/staging/
+_sf = Path(_CFG.get("database", {}).get("folder", "db/data/systems"))
+SYSTEMS_DIR = _sf if _sf.is_absolute() else PROJECT / _sf
+
+
+def system_db(system: str) -> Path:
+    return SYSTEMS_DIR / str(system) / "logs.duckdb"
+
+
+def all_system_dbs() -> list[Path]:
+    return sorted(SYSTEMS_DIR.glob("*/logs.duckdb")) if SYSTEMS_DIR.is_dir() else []
+DEFAULT_ROOT = _CFG.get("ingest", {}).get("default_root") or ""
+# rows loaded before systems existed (and folders where no system number can be found) get this one
+DEFAULT_SYSTEM = str(_CFG.get("ingest", {}).get("default_system") or "1064")
+
+
+def apply_sql(con, default_system: str = DEFAULT_SYSTEM, pct=(5, 55)):
+    """(Re)create the views (views.sql) and the UI summary tables (derived.sql).
+    `pct`: where the two steps start on the progress bar."""
+    ensure_system_columns(con, default_system)
+    labels = {"views.sql": "Clock-corrected time, severity and noise flags",
+              "derived.sql": "Summary tables for the timeline, critical events and start screen"}
+    for name, at in zip(("views.sql", "derived.sql"), pct):
+        f = DB_DIR / name
+        if f.exists():
+            print(f"applying {name} ...", flush=True)
+            progress("build", at, labels[name])
+            con.execute(f.read_text(encoding="utf-8"))
+
+
+# ------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=DEFAULT_ROOT)
+    ap.add_argument("--db", default=None, help="database file (default: db/data/systems/<system>/logs.duckdb)")
+    ap.add_argument("--sql-only", action="store_true", help="only re-apply views.sql + derived.sql "
+                                                             "(to --system's database, or to every system's)")
+    ap.add_argument("--staging", default=None, help="parquet staging dir (default: next to the database)")
+    ap.add_argument("--workers", type=int, default=min(24, os.cpu_count() or 4))
+    ap.add_argument("--only", default="ana,int,switch")
+    ap.add_argument("--system", default=None, help="system number of the folder (default: read from the edge zips)")
+    ap.add_argument("--fallback-system", default=None,
+                    help="system to use when the folder has no edge export to read it from (e.g. switch logs only)")
+    ap.add_argument("--switch-tz", default="UTC", help="timezone the switches log in (Junos default UTC)")
+    ap.add_argument("--build-only", action="store_true", help="skip parsing; rebuild tables from staging")
+    ap.add_argument("--parse-only", action="store_true", help="parse into staging but don't touch the DB "
+                                                               "(can run while the web server is up)")
+    ap.add_argument("--force", action="store_true", help="re-parse files that are already in staging")
+    ap.add_argument("--full", action="store_true", help="rebuild the whole database from all parsed files "
+                                                         "(default: add only the files that are new)")
+    ap.add_argument("--limit", type=int, default=0, help="debug: only run N tasks")
+    ap.add_argument("--dry-run", action="store_true", help="only show what would be loaded")
+    a = ap.parse_args()
+
+    root = Path(a.root)
+    if a.sql_only:
+        dbs = [Path(a.db)] if a.db else [system_db(a.system)] if a.system else all_system_dbs()
+        for i, db in enumerate(dbs):
+            print(f"database {db}", flush=True)
+            con = open_db(db)
+            apply_sql(con, db.parent.name if not a.db else DEFAULT_SYSTEM,
+                      pct=(100 * i / len(dbs) + 5 / len(dbs), 100 * i / len(dbs) + 55 / len(dbs)))
+            con.execute("CHECKPOINT")
+            con.close()
+        progress("build", 100, "Done")
+        return
+    if not a.root:
+        ap.error("--root is required (or set [ingest] default_root in config.toml)")
+    only = set(a.only.split(","))
+    if not root.exists():
+        sys.exit(f"ERROR: folder or file not found or not reachable: {root}")
+    print(f"looking for logs in {root} (and its sub-folders) ...", flush=True)
+    found = discover(root)
+    report(found, root)
+    system = detect_system(found, a.system)
+    hosts = sorted({c.host for c in found.exports if c.host})
+    if not system and a.fallback_system and (found.switch_logs or found.alerts):
+        system = str(a.fallback_system)
+        print(f"system {system}: no edge export in this folder to read the system number from, so it is loaded "
+              f"into the system that is open", flush=True)
+    elif system:
+        print(f"system {system}" + ("" if a.system else f" (from {', '.join(hosts)})"), flush=True)
+    if system:
+        progress("found", 0, f"System {system}", system=system)
+    db = Path(a.db).resolve() if a.db else system_db(system or "unknown")
+    staging = Path(a.staging) if a.staging else db.parent / "staging"
+    tasks, configs, manifest = plan(found, staging, only, a.switch_tz, system)
+    if not manifest and not a.build_only:
+        # nothing to load: stop here instead of rebuilding the whole database for nothing
+        sys.exit(f"ERROR: nothing to load in {root}. Looked in all sub-folders for edge exports (zip or "
+                 f"unzipped folders with prisma_logs/ and system_config/) and switch PuTTY captures.")
+    if manifest and not system:
+        sys.exit(f"ERROR: could not find the system number in {root} (no system_config/*_effective_params.yaml "
+                 f"in the Ana/Int exports); pass --system <number>")
+    if not a.force:   # incremental: files parsed by an earlier run are reused
+        before = len(tasks)
+        tasks = [t for t in tasks if not (staging / TABLE_OF[t["kind"]] / f"{t['id']}.parquet").exists()]
+        print(f"{before - len(tasks)} files already in staging (use --force to re-parse)", flush=True)
+    if a.limit:
+        tasks = tasks[-a.limit:]
+    print(f"{len(tasks)} files to parse ({sum(t['size'] for t in tasks)/1e9:.1f} GB), "
+          f"{len(configs)} config files, {sum(1 for m in manifest if m['kind']=='skip')} skipped", flush=True)
+    if a.dry_run:
+        from collections import Counter
+        for (src, comp), n in sorted(Counter((t["source"], t["component"]) for t in tasks).items()):
+            print(f"  {src:6s} {comp:32s} {n:4d} files")
+        return
+
+    if not a.build_only:
+        done = 0
+        failed = []
+        t0 = time.time()
+        total_bytes = sum(t["size"] for t in tasks) or 1
+        done_bytes = 0
+        progress("parse", 0, "Reading log files", done=0, total=len(tasks), bytes_done=0, bytes_total=total_bytes)
+        with ProcessPoolExecutor(max_workers=a.workers) as ex:
+            futs = {ex.submit(run_task, t): t for t in tasks}
+            for f in as_completed(futs):
+                t = futs[f]
+                done += 1
+                done_bytes += t["size"]
+                elapsed = time.time() - t0
+                frac = done_bytes / total_bytes
+                progress("parse", 100 * frac, "Reading log files", done=done, total=len(tasks),
+                         bytes_done=done_bytes, bytes_total=total_bytes,
+                         eta_s=round(elapsed / frac - elapsed) if frac > 0.02 else None)
+                try:
+                    r = f.result()
+                    print(f"[{done}/{len(tasks)} {time.time()-t0:6.0f}s] {t['source']}:{t['file']} -> {r['rows']:,} rows ({r['secs']}s)", flush=True)
+                except Exception:
+                    failed.append(t["file"])
+                    print(f"FAILED {t['file']}\n{traceback.format_exc()}", flush=True)
+        if failed:
+            print(f"{len(failed)} files failed: {failed}", flush=True)
+    if a.parse_only:
+        print("parse-only: staging updated, database not touched", flush=True)
+        return
+    db.parent.mkdir(parents=True, exist_ok=True)
+    print(f"database {db}", flush=True)
+    build(db, staging, root, configs, manifest, only, system, system or DEFAULT_SYSTEM, found, full=a.full or a.force)
+
+
+if __name__ == "__main__":
+    main()

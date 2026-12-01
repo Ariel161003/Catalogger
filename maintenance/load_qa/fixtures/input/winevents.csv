@@ -1,0 +1,5 @@
+"TimeCreated","Id","LevelDisplayName","ProviderName","LogName","MachineName","RecordId","Message"
+"11/19/2026 12:14:40 PM","37","Warning","Microsoft-Windows-Time-Service","System","prisma-210-1064","9001","The time service has not synchronized the system time for the last 86400 seconds"
+"11/19/2026 1:02:03 AM","1000","Error","PZ-supervisor","PZ-supervisor","prisma-210-1064","9002","amqp_queue_declare [passive] failed
+second line of message"
+"not a date","x","Information","Prov","Application","","","bad id and date"

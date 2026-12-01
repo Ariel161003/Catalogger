@@ -1,0 +1,107 @@
+# load-qa regression cases: one [[case]] per fixture.
+#
+#   id        name of the case; its expected output is fixtures/expected/<id>.json
+#   parser    a key of PARSERS in db/ingest/parsers.py (pz, preprocessor, rabbit, ...), or one of:
+#               edge_classify  each input line is a zip member name -> ingest.classify() + component_of()
+#               be_line        each input line is one BE container log line -> be_export.classify()
+#               be_syslog      each input line is one BE host syslog line -> be_export._SYSLOG + classify()
+#   input     file in fixtures/input/
+#   source / host / component   the ctx the parser gets (defaults: int / prisma-210-1064 / test)
+#   opts      extra ctx options, e.g. split_embedded for supervisor.log
+#   why       what the case protects; shown in the report
+#
+# Adding a case: add the input file + a [[case]] here, run
+#   python maintenance/load_qa/load_qa.py --update <id>
+# then READ fixtures/expected/<id>.json and check every value by hand before keeping it.
+
+[[case]]
+id = "pz_basic"
+parser = "pz"
+input = "pz_basic.log"
+component = "collector"
+why = "pz Python format: thread optional, multi-line traceback joined, credentials masked"
+
+[[case]]
+id = "pz_orphan"
+parser = "pz"
+input = "pz_orphan.log"
+component = "externalizer"
+why = "text before the first timestamp is kept with ts=NULL, ts_inferred=true"
+
+[[case]]
+id = "pz_supervisor"
+parser = "pz"
+input = "pz_supervisor.log"
+component = "supervisor"
+opts = { split_embedded = true }
+why = "supervisor.log: child stdout echoes flagged stdout-echo, glued records split"
+
+[[case]]
+id = "preprocessor"
+parser = "preprocessor"
+input = "preprocessor.log"
+component = "preprocessor"
+why = "C++ pplib format: dd/mm/yy, ms padded to 2 digits ('.05' = 5 ms), lower-case level"
+
+[[case]]
+id = "rabbit"
+parser = "rabbit"
+input = "rabbit.log"
+component = "rabbitmq"
+why = "rabbit.log: explicit offset converted to UTC (incl. negative half-hour), continuation lines"
+
+[[case]]
+id = "telegraf"
+parser = "telegraf"
+input = "telegraf.log"
+component = "telegraf"
+why = "telegraf.log: UTC, D!/I!/W!/E! levels, optional [plugin]"
+
+[[case]]
+id = "mongod"
+parser = "mongod"
+input = "mongod.log"
+component = "mongod"
+why = "mongod JSON lines: offset -> UTC, D2 -> DEBUG, attr into extra, non-JSON kept"
+
+[[case]]
+id = "access"
+parser = "access"
+input = "access.log"
+component = "backoffice_v2_nginx"
+why = "combined access log (nginx / rabbit mgmt): offset -> UTC, '-' bytes, no referer/UA, junk skipped, token masked"
+
+[[case]]
+id = "winevents"
+parser = "winevents"
+input = "winevents.csv"
+source = "int"
+component = "PZEventLogs"
+why = "Windows event CSV: 12h clock, multi-line quoted message, bad Id/date tolerated"
+
+[[case]]
+id = "juniper"
+parser = "juniper"
+input = "juniper.log"
+source = "switch"
+host = "50.0.0.254"
+component = "junos"
+why = "Junos PuTTY capture: year from capture header (Dec -> previous year), pager residue, repeats, uptime/routing-engine boot info"
+
+[[case]]
+id = "edge_classify"
+parser = "edge_classify"
+input = "edge_members.txt"
+why = "which parser each zip member goes to; names with version/date stripped to the component"
+
+[[case]]
+id = "be_lines"
+parser = "be_line"
+input = "be_lines.txt"
+why = "every BE container log format: pz, rabbit, telegraf, focus-server, python default, uvicorn, klog, coredns, influx, logfmt, mongod/k8s-event/webapp/pino JSON"
+
+[[case]]
+id = "be_syslog"
+parser = "be_syslog"
+input = "be_syslog.txt"
+why = "BE host syslog / auth.log header (time, host, process[pid]) + inner line classification"
