@@ -36,7 +36,6 @@ The database can hold several **systems**. A system is identified by the number 
 - **The SQL tab** runs against the open system's database. Every table also keeps a `system` column.
 - **When loading,** the system number is read from the edge zips themselves (`system_config/<host>_effective_params.yaml`). Load one system per folder. `--system` overrides the detected number, and `be_export.py --system 1064` is required for BE logs.
 - **Loading one system never removes another system's data.**
-- **Moving from the older single database.** `python db/ingest/split_by_system.py --apply` moves the old `db/data/logs.duckdb` and its cache into per-system folders (already done here).
 
 ## Run it
 
@@ -182,9 +181,8 @@ db/
   derived.sql      summary tables the UI reads (activity_minute, bit_minute, switch_boots, component_status, systems)
   example_queries.sql
   data/systems/<n>/ logs.duckdb + staging/ + system.toml for each system (not in git)
-  ingest/split_by_system.py  one-off move from the old single database
 docs/LOG_ANALYSIS_REFERENCE.md  everything learned about the system and its logs
-maintenance/       maintenance agents (see maintenance/README.md); load_qa/ = daily parser regression test
+maintenance/       maintenance agents (see maintenance/README.md); load_qa/ = weekly parser regression test
 .claude/agents/    Claude Code subagent definitions (load-qa-agent)
 ```
 

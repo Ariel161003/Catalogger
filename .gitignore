@@ -1,16 +1,11 @@
 # Data and databases
 db/data/
-staging/
 *.duckdb
 *.duckdb.wal
 *.parquet
 
-# Elasticsearch install / download (BE snapshot restore)
+# Elasticsearch install (BE snapshot restore)
 es/
-es_dl/
-
-# Old copy of db/ingest/, no longer used
-logdb/
 
 # Run output
 *.log

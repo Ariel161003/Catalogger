@@ -7,9 +7,9 @@ and loads the side data (alerts CSV, prp2 recording metadata, config files).
 
 Usage:
     python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch]
-    python db/ingest/ingest.py --build-only    # rebuild tables from db/data/staging, no re-parse
+    python db/ingest/ingest.py --build-only    # rebuild tables from the staging cache, no re-parse
     python db/ingest/ingest.py --sql-only      # only re-apply db/views.sql + db/derived.sql
-Default DB: db/data/logs.duckdb (staging next to it).
+Default DB: db/data/systems/<system>/logs.duckdb (staging next to it).
 """
 from __future__ import annotations
 
