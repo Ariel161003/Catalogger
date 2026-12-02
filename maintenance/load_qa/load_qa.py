@@ -6,7 +6,8 @@ fixtures/expected. Writes a report (reports/load-qa-latest.html + .json, plus a 
 --notify, pops a Windows notification when something fails.
 
     python maintenance/load_qa/load_qa.py                 # run all cases, print a summary
-    python maintenance/load_qa/load_qa.py --notify        # same + Windows notification on failure (the daily task)
+    python maintenance/load_qa/load_qa.py --notify        # same + Windows notification on failure
+    python maintenance/load_qa/load_qa.py --notify --diagnose  # the daily task: on failure Claude diagnoses it too
     python maintenance/load_qa/load_qa.py --update ID ... # accept the current output of these cases as expected
     python maintenance/load_qa/load_qa.py --update-all    # accept all (only after reviewing the diff!)
 
@@ -68,6 +69,11 @@ def run_case(case: dict) -> list:
             out.append({"input": m, "kind": k, "component": comp, "opts": opts,
                         "component_of": list(ingest.component_of(m))})
         return out
+    if kind == "zip_layout":
+        # blocks separated by a blank line, each the member list of one zip -> where the export starts in it
+        import ingest
+        blocks = [b.splitlines() for b in path.read_text(encoding="utf-8").strip().split("\n\n")]
+        return [{"names": b, "prefix": ingest.zip_prefix(b)} for b in blocks]
     if kind == "be_line":
         import be_export
         return [{"input": m, **dict(zip(("level", "logger", "thread", "message", "raw"), be_export.classify(m)))}
@@ -89,8 +95,10 @@ def run_case(case: dict) -> list:
     ctx = {"source": case.get("source", "int"), "host": case.get("host", "prisma-210-1064"),
            "component": case.get("component", "test"), "file": case["input"], "switch_tz": "UTC"}
     ctx |= case.get("opts", {})
-    # same as ingest._open_lines: text with newline="" so the csv module sees quoted newlines
-    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+    # opened exactly as a real load opens it (ingest.open_text: encoding detection, newline="" for csv)
+    import ingest
+    _, fh = ingest.open_text(None, None, str(path))
+    with fh:
         return [_norm(r) for r in parsers.PARSERS[kind](fh, ctx)]
 
 
@@ -141,7 +149,15 @@ def _hashes():
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:12] for p in WATCHED if p.exists()}
 
 
-def run_all(only: set[str] | None = None) -> dict:
+def failures(rep: dict) -> list[str]:
+    """Names of everything that failed: golden case ids + shared test-set files."""
+    bad = [r["id"] for r in rep["results"] if r["status"] != "pass"]
+    ts = rep.get("test_set") or {}
+    bad += [f"test-set:{f['file']}" for f in ts.get("files", []) if f["status"] in ("fail", "error", "unrecognised")]
+    return bad
+
+
+def run_all(only: set[str] | None = None, with_test_set: bool = True) -> dict:
     cases = tomllib.loads((FIX / "cases.toml").read_text(encoding="utf-8"))["case"]
     results = []
     for c in cases:
@@ -165,9 +181,18 @@ def run_all(only: set[str] | None = None) -> dict:
     prev = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     now = _hashes()
     changed = [f for f, h in now.items() if prev.get("hashes", {}).get(f) not in (None, h)]
+    ts = None
+    if with_test_set and not only:
+        import test_set
+        try:
+            ts = test_set.run()
+        except Exception as e:
+            ts = {"status": "error", "ok": False, "detail": f"{type(e).__name__}: {e}", "files": [],
+                  "traceback": traceback.format_exc()[-2000:]}
     return {
         "run_at": datetime.now().isoformat(timespec="seconds"),
-        "ok": all(r["status"] == "pass" for r in results),
+        "ok": all(r["status"] == "pass" for r in results) and (ts is None or ts["ok"]),
+        "test_set": ts,
         "passed": sum(r["status"] == "pass" for r in results),
         "total": len(results),
         "results": results,
@@ -219,6 +244,32 @@ def write_report(rep: dict) -> Path:
         detail += (f'<div class="case" id="{e(r["id"])}"><h3 class="bad">{e(r["id"])} - {e(r["status"])}</h3>'
                    f'<p class="mut">parser <code>{e(r["parser"])}</code>, input <code>fixtures/input/{e(r["input"])}</code>. '
                    f'{e(r["why"])}</p>{body}</div>')
+    ts = rep.get("test_set")
+    ts_html = ""
+    if ts:
+        cls = {"pass": "ok", "fail": "bad", "error": "bad", "unavailable": "warn"}.get(ts["status"], "mut")
+        ts_html = (f'<h2>Shared test set</h2><p class="mut">{e(ts.get("root", ""))}</p>'
+                   f'<p class="{cls}"><b>{e(ts["status"])}</b>'
+                   + (f' &middot; {ts["passed"]}/{ts["total"]} files read correctly &middot; {ts.get("secs", "")} s'
+                      if "total" in ts else "") + f' {e(ts.get("detail", ""))}</p>')
+        if ts.get("traceback"):
+            ts_html += f'<pre>{e(ts["traceback"])}</pre>'
+        if ts.get("files"):
+            order = {"error": 0, "fail": 1, "unrecognised": 2, "empty": 3, "pass": 4}
+            trs = ""
+            for f in sorted(ts["files"], key=lambda f: order.get(f["status"], 5)):
+                pct = f"{f['parsed_pct']}%" if f.get("parsed_pct") is not None else ""
+                more = "".join(f"<pre>{e(s)}</pre>" for s in f.get("samples", []))
+                if f.get("traceback"):
+                    more += f"<pre>{e(f['traceback'])}</pre>"
+                trs += (f'<tr><td class="{"ok" if f["status"] == "pass" else "bad"}">{e(f["status"])}</td>'
+                        f'<td>{pct}</td><td>{f.get("lines", "")}{" (first)" if f.get("truncated") else ""}</td>'
+                        f'<td>{e(f.get("kind", ""))}</td><td><code>{e(f["file"])}</code>'
+                        f'<div class="mut">{e(f.get("detail", ""))}</div>{more}</td></tr>')
+            ts_html += ('<table><tr><th>status</th><th>parsed</th><th>lines</th><th>parser</th><th>file</th></tr>'
+                        f'{trs}</table>')
+        for n in ts.get("notes", []):
+            ts_html += f'<p class="mut">{e(n)}</p>'
     extra = ""
     if rep["code_changed_since_last_run"]:
         extra += f'<p class="warn">Loader code changed since the last run: {e(", ".join(rep["code_changed_since_last_run"]))}</p>'
@@ -229,9 +280,11 @@ def write_report(rep: dict) -> Path:
 <h1>Load QA: {verdict}</h1>
 <p class="mut">{e(rep["run_at"])} &middot; {rep["passed"]}/{rep["total"]} cases passed &middot; maintenance/load_qa/load_qa.py</p>
 {extra}
+<h2>Golden cases</h2>
 <table><tr><th>case</th><th>parser</th><th>status</th><th>records</th><th>protects</th></tr>{rows}</table>
 {detail}
-{"" if rep["ok"] else '<p class="mut">Next step: ask Claude to run the <b>load-qa-agent</b> - it reads this report, finds the cause and writes a fix proposal next to it (reports/load-qa-diagnosis.md).</p>'}
+{ts_html}
+{"" if rep["ok"] else '<p class="mut">Diagnosis: <a href="load-qa-diagnosis.html">load-qa-diagnosis.html</a> (written automatically by the daily run, or run <code>python maintenance/load_qa/diagnose.py</code>).</p>'}
 </body></html>"""
     latest = REPORTS / "load-qa-latest.html"
     latest.write_text(page, encoding="utf-8")
@@ -243,10 +296,24 @@ def write_report(rep: dict) -> Path:
             p.unlink(missing_ok=True)
     with open(REPORTS / "history.log", "a", encoding="utf-8") as fh:
         fh.write(f'{rep["run_at"]} {"PASS" if rep["ok"] else "FAIL"} {rep["passed"]}/{rep["total"]}'
-                 f'{" failed=" + ",".join(r["id"] for r in rep["results"] if r["status"] != "pass") if not rep["ok"] else ""}\n')
+                 f'{_ts_short(rep)}'
+                 f'{" failed=" + ",".join(failures(rep)) if not rep["ok"] else ""}\n')
     STATE.write_text(json.dumps({"hashes": rep["code_hashes"], "last_run": rep["run_at"], "ok": rep["ok"]}, indent=2),
                      encoding="utf-8")
     return latest
+
+
+def _short_list(items: list[str], n: int = 4) -> str:
+    """For a notification: the first few names, then '+N more'."""
+    names = [i.replace("test-set:", "test set: ").split("!")[-1].split("  (")[0] for i in items]
+    return ", ".join(names[:n]) + (f" +{len(names) - n} more" if len(names) > n else "")
+
+
+def _ts_short(rep: dict) -> str:
+    ts = rep.get("test_set")
+    if not ts:
+        return ""
+    return f" test-set={ts['status']}" + (f" {ts['passed']}/{ts['total']}" if "total" in ts else "")
 
 
 def notify(title: str, message: str, report: Path):
@@ -266,6 +333,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--notify", action="store_true", help="Windows notification when a case fails")
     ap.add_argument("--notify-always", action="store_true", help="notify on success too (to test the notification)")
+    ap.add_argument("--diagnose", action="store_true",
+                    help="on failure, have Claude (load-qa-agent) diagnose it and propose a tested fix (diagnose.py)")
+    ap.add_argument("--fix", action="store_true",
+                    help="with --diagnose: commit a tested fix on its own branch load-qa/auto-fix-<date> (fix.py)")
     ap.add_argument("--update", nargs="+", metavar="ID", help="write the current output as expected for these cases")
     ap.add_argument("--update-all", action="store_true")
     a = ap.parse_args()
@@ -274,7 +345,7 @@ def main():
         sys.stdout = sys.stderr = io.StringIO()
 
     if a.update or a.update_all:
-        rep = run_all(set(a.update) if a.update else None)
+        rep = run_all(set(a.update) if a.update else None, with_test_set=False)
         for r in rep["results"]:
             if "_actual" not in r:
                 print(f"{r['id']}: ERROR {r.get('detail')} - not updated")
@@ -302,16 +373,62 @@ def main():
         print(f"  coverage: {w}")
     if rep["code_changed_since_last_run"]:
         print(f"  code changed since last run: {', '.join(rep['code_changed_since_last_run'])}")
-    print(f"{'PASS' if rep['ok'] else 'FAIL'} {rep['passed']}/{rep['total']}  report: {report}")
+    ts = rep.get("test_set")
+    if ts:
+        print(f"  test set: {ts['status']}" + (f" {ts['passed']}/{ts['total']} files" if "total" in ts else "")
+              + f"  {ts.get('detail', '')}")
+        for f in ts.get("files", []):
+            if f["status"] in ("fail", "error", "unrecognised"):
+                print(f"    {f['status']:<12} {f['file']}  {f.get('detail', '')}")
+    print(f"{'PASS' if rep['ok'] else 'FAIL'} {rep['passed']}/{rep['total']}{_ts_short(rep)}  report: {report}")
 
+    bad = failures(rep)
     if (a.notify and not rep["ok"]) or a.notify_always:
-        bad = [r["id"] for r in rep["results"] if r["status"] != "pass"]
         if rep["ok"]:
             notify("Load QA passed", f"All {rep['total']} log formats load correctly.", report)
-        else:
+        elif not a.diagnose:
             notify("Load QA: modification needed",
-                   f"{len(bad)} of {rep['total']} log formats broke: {', '.join(bad)}. Click to open the report.", report)
+                   f"{len(bad)} checks failed: {_short_list(bad)}. Click to open the report.", report)
+    if a.diagnose and not rep["ok"]:
+        run_diagnosis(bad, rep["total"], report, a.notify or a.notify_always, fix=a.fix)
     return 0 if rep["ok"] else 1
+
+
+def run_diagnosis(bad: list[str], total: int, report: Path, show: bool, fix: bool = False):
+    import diagnose
+    try:
+        if show and not diagnose.already_diagnosed():
+            notify("Load QA: modification needed",
+                   f"{len(bad)} checks failed: {_short_list(bad)}. Claude is diagnosing it "
+                   f"(a few minutes); a second notification follows.", report)
+        r = diagnose.diagnose()
+    except Exception as e:
+        print(f"  diagnosis failed: {type(e).__name__}: {e}")
+        if show:
+            notify("Load QA: diagnosis failed", f"{len(bad)} checks failed ({_short_list(bad)}), but the automatic "
+                   f"diagnosis failed: {type(e).__name__}: {str(e)[:150]}. Open the report.", report)
+        return
+    patch = diagnose.PATCH_TEXT[r["patch_status"]]
+    print(f"  diagnosis {r['status']}: {r['summary']}\n  {patch}\n  -> {r['path']}")
+    if fix:
+        import fix as fixer
+        try:
+            f = fixer.apply_fix()
+        except Exception as e:
+            f = {"status": "failed", "detail": f"{type(e).__name__}: {e}"}
+        print(f"  fix {f['status']}: {f.get('branch', '')} {f.get('detail', '')}")
+        if f["status"] == "applied" or f["status"] == "already" and f.get("was") == "applied":
+            again = " (earlier)" if f["status"] == "already" else ""
+            if show:
+                notify(f"Load QA: fixed automatically{again}",
+                       f"{r['summary']} Fix {f['detail']}. Committed on branch {f['branch']} ({f['commit']}), "
+                       f"not merged: git merge {f['branch']}", r["path"])
+            return
+        if f["status"] in ("failed", "skipped"):
+            patch += f" Not applied automatically: {f['detail'][:160]}"
+    if show:
+        again = " (already diagnosed earlier)" if r["status"] == "cached" else ""
+        notify(f"Load QA: diagnosis ready{again}", f"{r['summary']} {patch}", r["path"])
 
 
 if __name__ == "__main__":

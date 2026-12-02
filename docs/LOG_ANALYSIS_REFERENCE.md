@@ -53,6 +53,8 @@ Zip member naming: active `<component>_<ver>.log`, rotated `<component>_<ver>.YY
 | telegraf.log | `2026-11-22T10:40:18Z D! [plugin] msg` | UTC |
 | mongod.log | JSON lines, `t.$date` with offset | explicit offset |
 | nginx / rabbit_management access | combined log format, `[15/Nov/2026:00:00:40 +0200]` | explicit offset |
+| backoffice_v2_nginx_error.log | `2026/11/25 10:10:51 [error] 6112#16652: *92 msg` (parsed by the pz parser) | local (assumed, like the other edge logs) |
+| w32tm_<ver>.log (Windows time service debug log) | **UTF-16LE, no BOM**; `155371 12:36:32.6265562s - ReadConfig: msg`, first number = days since 1601-01-01 | UTC (last line = file mtime) |
 | Windows events CSV | `TimeCreated` = `11/19/2026 12:14:40 PM` | local |
 | metrics `*.zst` | Influx line protocol, epoch-ns | UTC |
 | Junos syslog | `Nov 21 06:00:03  pele phone-home[15838]: PHCD_…: msg`, `last message repeated N times` | **no year, no tz, clock wrong** (see §6) |

@@ -45,3 +45,8 @@ memory_share = 0.5
 
 # Pre-filled in the Data tab, and the default for db/ingest/ingest.py --root
 default_root = '\\10.50.0.38\d\Sites\Panda\operations\2026-11\2026-11-22'
+
+[maintenance]
+# Shared test set for maintenance/load_qa: real log files the loader must be able to read.
+# Drop logs in any layout (edge zips, switch captures, loose log files). Empty = not checked.
+test_set = '\\10.50.0.115\d\FCC\14.catalogger\Test-set'

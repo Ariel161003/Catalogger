@@ -1,0 +1,5 @@
+2026/11/25 10:10:51 [error] 6112#16652: *92 upstream timed out (10060: A connection attempt failed) while reading upstream, client: 10.0.0.1, server: localhost, request: "GET /api/health HTTP/1.1", upstream: "http://127.0.0.1:8000/api/health", host: "localhost"
+2026/11/25 10:12:03 [warn] 6112#16652: *95 an upstream response is buffered to a temporary file
+2026/11/25 10:15:40 [crit] 6112#16652: *97 connect() failed, request: "GET /api/x?token=FakeToken123 HTTP/1.1"
+2026/11/25 10:20:00 [notice] 6112#16652: signal process started
+2026-11-25 10:20:01,250 [INFO] [MainThread] pz.backoffice: not nginx, still a pz line

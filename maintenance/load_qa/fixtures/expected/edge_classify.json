@@ -173,7 +173,7 @@
  },
  {
   "input": "prisma_logs/w32tm.log",
-  "kind": "pz",
+  "kind": "w32tm",
   "component": "w32tm",
   "opts": {},
   "component_of": [

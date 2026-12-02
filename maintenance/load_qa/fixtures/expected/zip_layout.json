@@ -1,0 +1,32 @@
+[
+ {
+  "names": [
+   "prisma_logs/pz.log",
+   "system_config/prisma-210-1064_effective_params.yaml",
+   "event_viewer_logs/PZEventLogs.csv"
+  ],
+  "prefix": ""
+ },
+ {
+  "names": [
+   "Ana-extracted_logs_2026-11-25_2026-11-29/",
+   "Ana-extracted_logs_2026-11-25_2026-11-29/event_viewer_logs/PZEventLogs.csv",
+   "Ana-extracted_logs_2026-11-25_2026-11-29/prisma_logs/collector_11.63.12034.log"
+  ],
+  "prefix": "Ana-extracted_logs_2026-11-25_2026-11-29/"
+ },
+ {
+  "names": [
+   "collector11.36.10527.log.2026-02-19",
+   "pz.bit_status.log.2026-02-19"
+  ],
+  "prefix": null
+ },
+ {
+  "names": [
+   "A/prisma_logs/pz.log",
+   "B/prisma_logs/pz.log"
+  ],
+  "prefix": null
+ }
+]

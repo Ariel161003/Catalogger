@@ -110,6 +110,8 @@ def classify(member: str):
         return ("rabbit", "rabbitmq", {})
     if base.startswith("telegraf"):
         return ("telegraf", "telegraf", {})
+    if base.startswith("w32tm"):
+        return ("w32tm", "w32tm", {})
     if base.startswith("supervisor"):
         return ("pz", "supervisor", {"split_embedded": True})
     if "/preprocessor/" in low or base.startswith("preprocessor"):
@@ -127,13 +129,36 @@ def classify(member: str):
 
 
 # ------------------------------------------------------------------ worker
+def _sniff_encoding(head: bytes) -> str:
+    """UTF-8 unless the file says otherwise: a BOM, or UTF-16 without one (Windows tools such as w32tm write
+    UTF-16LE with no BOM: every second byte of ASCII text is NUL)."""
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if len(head) >= 4:
+        odd, even = head[1::2], head[0::2]
+        if odd.count(0) >= len(odd) * 0.9 and even.count(0) == 0:
+            return "utf-16-le"
+        if even.count(0) >= len(even) * 0.9 and odd.count(0) == 0:
+            return "utf-16-be"
+    return "utf-8"
+
+
+def open_text(zip_path: str | None, member: str | None, path: str | None):
+    """-> (zipfile or None, text stream) for a log file on disk or inside a zip, with its encoding detected."""
+    zf = None
+    if zip_path:
+        zf = zipfile.ZipFile(zip_path)
+        raw = io.BufferedReader(zf.open(member))
+    else:
+        raw = open(path, "rb")
+    enc = _sniff_encoding(raw.peek(64)[:64])
+    return zf, io.TextIOWrapper(raw, encoding=enc, errors="replace", newline="")
+
+
 def _open_lines(task):
-    if task["zip"]:
-        zf = zipfile.ZipFile(task["zip"])
-        fh = zf.open(task["member"])
-        return zf, io.TextIOWrapper(fh, encoding="utf-8", errors="replace", newline="")
-    fh = open(task["path"], "r", encoding="utf-8", errors="replace", newline="")
-    return None, fh
+    return open_text(task["zip"], task["member"], task["path"])
 
 
 def run_task(task):
@@ -232,14 +257,20 @@ class Container:
         self.path = path
         self.is_zip = path.is_file()
         self._members = None
+        self.prefix = ""          # wrapping folder inside the zip, e.g. "Ana-extracted_logs_X/"
         self.host = None          # from system_config/<host>_effective_params.yaml
         self.folder = self.source = None
 
     def members(self) -> list[tuple[str, int]]:
+        """Member names relative to the export (prisma_logs/...), whatever folder the zip wraps them in."""
         if self._members is None:
             if self.is_zip:
                 with zipfile.ZipFile(self.path) as zf:
-                    self._members = [(i.filename, i.file_size) for i in zf.infolist()]
+                    infos = zf.infolist()
+                    self.prefix = zip_prefix([i.filename for i in infos]) or ""
+                    n = len(self.prefix)
+                    self._members = [(i.filename[n:], i.file_size) for i in infos
+                                     if i.filename.startswith(self.prefix) and len(i.filename) > n]
             else:
                 self._members = [(f.relative_to(self.path).as_posix(), f.stat().st_size)
                                  for f in sorted(self.path.rglob("*")) if f.is_file()]
@@ -248,8 +279,13 @@ class Container:
     def read(self, member: str) -> bytes:
         if self.is_zip:
             with zipfile.ZipFile(self.path) as zf:
-                return zf.read(member)
+                return zf.read(self.zip_name(member))
         return (self.path / member).read_bytes()
+
+    def zip_name(self, member: str) -> str:
+        """The name inside the zip of a member returned by members()."""
+        self.members()
+        return self.prefix + member
 
     @property
     def key(self) -> str:
@@ -294,11 +330,28 @@ def _is_export_dir(d: Path) -> bool:
     return "prisma_logs" in names and ("system_config" in names or "event_viewer_logs" in names)
 
 
+_EXPORT_DIRS = ("prisma_logs/", "system_config/")
+
+
+def zip_prefix(names: list[str]) -> str | None:
+    """Where the export starts inside a zip: "" for an export zipped from inside its folder, "<folder>/" for one
+    zipped with its folder around it (Ana-extracted_logs_X/prisma_logs/...); None if it is not an export."""
+    tops = set()
+    for n in names[:5000]:
+        n = n.replace("\\", "/").lstrip("/")
+        low = n.lower()
+        if low.startswith(_EXPORT_DIRS):
+            return ""
+        top, _, rest = n.partition("/")
+        if rest.lower().startswith(_EXPORT_DIRS):
+            tops.add(top + "/")
+    return tops.pop() if len(tops) == 1 else None
+
+
 def _is_export_zip(f: Path) -> bool:
     try:
         with zipfile.ZipFile(f) as zf:
-            return any(n.replace("\\", "/").lstrip("/").lower().startswith(("prisma_logs/", "system_config/"))
-                       for n in zf.namelist()[:5000])
+            return zip_prefix(zf.namelist()) is not None
     except (OSError, zipfile.BadZipFile):
         return False
 
@@ -425,7 +478,7 @@ def plan(found: Found, staging: Path, only: set[str], switch_tz: str, system: st
             # id from source/host/export name/member (not the absolute path), so the same export read from
             # F:, from the share, or unzipped maps to the same staging file instead of being loaded twice
             tasks.append({"id": tid(source, host, c.key, member),
-                          "zip": str(c.path) if c.is_zip else None, "member": member if c.is_zip else None,
+                          "zip": str(c.path) if c.is_zip else None, "member": c.zip_name(member) if c.is_zip else None,
                           "path": None if c.is_zip else str(c.path / member),
                           "kind": kind, "component": comp, "opts": opts,
                           "source": source, "host": host, "file": member, "system": system,

@@ -87,6 +87,10 @@ _PZ = re.compile(
     r"(?:\[([^\]]*)\] )?([^\s:\[][^:]*?): ?(.*)"
 )
 _PZ_START = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[")
+# nginx error log (backoffice_v2_nginx_error.log, classified as pz): naive local time like the other edge logs
+# 2026/11/25 10:10:51 [error] 6112#16652: *92 upstream timed out ...
+_NGX_ERR = re.compile(r"(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d) \[(\w+)\] (\d+)#(\d+): ?(.*)")
+_NGX_LVL = {"warn": "WARNING", "crit": "CRITICAL", "emerg": "FATAL"}
 # fragments of plain python logging that leak into supervisor stdout capture
 _PYBASIC = re.compile(r"(DEBUG|INFO|WARNING|ERROR|CRITICAL):([\w.\-]+):(.*)")
 _SUP_SPLIT = re.compile(
@@ -118,6 +122,14 @@ def parse_pz(lines, ctx):
                     if out:
                         yield out
                     continue
+            if piece[:2] == "20" and (g := _NGX_ERR.match(piece)):
+                ts = datetime(int(g[1]), int(g[2]), int(g[3]), int(g[4]), int(g[5]), int(g[6]))
+                last_ts = ts
+                out = acc.start(_ev(ctx, n, ts, EDGE_TZ, level=_NGX_LVL.get(g[7], g[7].upper()), thread=g[9],
+                                    logger="nginx", pid=int(g[8])), g[10])
+                if out:
+                    yield out
+                continue
             if split_mode:
                 b = _PYBASIC.match(piece)
                 if b and last_ts is not None:
@@ -133,6 +145,38 @@ def parse_pz(lines, ctx):
                     out = acc.start(_ev(ctx, n, last_ts, EDGE_TZ, level=None, ts_inferred=True), piece)
                     if out:
                         yield out
+    out = acc.flush()
+    if out:
+        yield out
+
+
+# ------------------------------------------------- Windows time service debug log
+# prisma_logs/w32tm_<ver>.log, written by w32time as UTF-16LE (no BOM; ingest.open_text detects it):
+# 155371 12:36:32.6265562s - ReadConfig: Found provider 'NtpClient':
+# The number is the day since 1601-01-01 and the time is UTC: the last line of a file matches the file's
+# modification time to the millisecond, minus the local UTC offset.
+_W32TM = re.compile(r"(\d{5,6}) (\d\d):(\d\d):(\d\d)\.(\d{1,7})s - ?(.*)")
+_W32TM_LOGGER = re.compile(r"([A-Za-z][\w]*)(?: \([^)]*\))?:(?:\s|$)")
+_W32TM_EPOCH = datetime(1601, 1, 1)
+
+
+def parse_w32tm(lines, ctx):
+    acc = _Acc()
+    for n, raw in enumerate(lines, 1):
+        line = raw.rstrip("\r\n")
+        m = _W32TM.match(line) if line[:1].isdigit() else None
+        if m:
+            frac = (m[5] + "000000")[:6]
+            ts = _W32TM_EPOCH + timedelta(days=int(m[1]), hours=int(m[2]), minutes=int(m[3]), seconds=int(m[4]),
+                                          microseconds=int(frac))
+            lg = _W32TM_LOGGER.match(m[6])
+            out = acc.start(_ev(ctx, n, ts, "UTC", logger=lg[1] if lg else None), m[6])
+            if out:
+                yield out
+        elif not acc.add(line) and line.strip():
+            out = acc.start(_ev(ctx, n, None, "UTC", ts_inferred=True), line)
+            if out:
+                yield out
     out = acc.flush()
     if out:
         yield out
@@ -405,10 +449,11 @@ PARSERS = {
     "access": parse_access,
     "winevents": parse_winevents,
     "juniper": parse_juniper,
+    "w32tm": parse_w32tm,
 }
 
 TABLE_OF = {
     "pz": "events", "preprocessor": "events", "rabbit": "events", "telegraf": "events",
-    "mongod": "events", "juniper": "events",
+    "mongod": "events", "juniper": "events", "w32tm": "events",
     "access": "http_access", "winevents": "win_events",
 }

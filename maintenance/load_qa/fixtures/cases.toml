@@ -105,3 +105,23 @@ id = "be_syslog"
 parser = "be_syslog"
 input = "be_syslog.txt"
 why = "BE host syslog / auth.log header (time, host, process[pid]) + inner line classification"
+
+[[case]]
+id = "nginx_error"
+parser = "pz"
+input = "nginx_error.log"
+component = "backoffice_v2_nginx_error"
+why = "nginx error log in prisma_logs (sent to the pz parser): YYYY/MM/DD local time, [level] mapped (warn->WARNING, crit->CRITICAL), pid#tid, token masked, a pz line in between still parses"
+
+[[case]]
+id = "w32tm"
+parser = "w32tm"
+input = "w32tm.log"
+component = "w32tm"
+why = "Windows time service debug log: UTF-16LE without BOM, day-since-1601 + UTC time with 7 fraction digits, logger prefix, untimed continuation line"
+
+[[case]]
+id = "zip_layout"
+parser = "zip_layout"
+input = "zip_layouts.txt"
+why = "where an edge export starts inside a zip: at the root, inside one wrapping folder (re-zipped export), or not an export at all (flat rotation zip, two wrapping folders)"
