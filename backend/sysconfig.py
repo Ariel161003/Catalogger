@@ -1,4 +1,4 @@
-"""Per-system settings kept next to each system's database: db/data/systems/<system>/system.toml
+"""Per-system settings kept next to each system's database: <[database] folder>/<system>/system.toml
 
     name = "Site name"
     switch_logs = true    # this system has Juniper switch logs (network layer)

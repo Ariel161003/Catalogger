@@ -123,11 +123,11 @@ From `linux-infra` (`stacks/logging-stack/…`):
 2. `PUT _snapshot/be {"type":"fs","settings":{"location":"F:/22-11-26/BE","readonly":true,"compress":true}}`
 3. `GET _snapshot/be/_all?ignore_unavailable=true` (missing `snap-*.dat` otherwise make it 404).
 4. `POST _snapshot/be/daily-snap-2026.11.22-tkcqmrjtt2g-avrxpg-35w/_restore {"indices":"logstash-logs-2026.11.15,…,logstash-logs-2026.11.22","include_global_state":false,"index_settings":{"index.number_of_replicas":0}}` (asking for all 89 fails: their `meta-*.dat` aren't in the copy). ~1 min, 5.3 GB on disk.
-5. `python db/ingest/be_export.py --system 1064` (PIT + search_after, 8 processes, ~2 min) → `db/data/systems/1064/staging/events/be_<index>.parquet`; then `python db/ingest/ingest.py --system 1064 --build-only` (or a full run) folds them into `events`.
+5. `python db/ingest/be_export.py --system 1064` (PIT + search_after, 8 processes, ~2 min) → `<db folder>/1064/staging/events/be_<index>.parquet`; then `python db/ingest/ingest.py --system 1064 --build-only` (or a full run) folds them into `events`.
 
 ## 8. The DuckDB database
 
-Built by `db/ingest/ingest.py` (parsers in `db/ingest/parsers.py`, views in `db/views.sql`, summary tables in `db/derived.sql`, examples in `db/example_queries.sql`). One database per system: `db/data/systems/<system>/logs.duckdb`. See README for the full CLI.
+Built by `db/ingest/ingest.py` (parsers in `db/ingest/parsers.py`, views in `db/views.sql`, summary tables in `db/derived.sql`, examples in `db/example_queries.sql`). One database per system: `<db folder>/<system>/logs.duckdb` (`[database] folder` in config.toml). See README for the full CLI.
 
 ```powershell
 pip install duckdb pyarrow zstandard

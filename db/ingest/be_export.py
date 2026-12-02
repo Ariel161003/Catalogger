@@ -6,7 +6,7 @@ LOG_ANALYSIS_REFERENCE.md section 7. Then:
     python db/ingest/be_export.py --es http://127.0.0.1:9200 --system 1064
     python db/ingest/ingest.py --system 1064 --build-only     # (or a full run)
 
-Writes <staging>/events/be_<index>.parquet (default staging: db/data/systems/<system>/staging) with source='be'. Documents are Filebeat records of two kinds:
+Writes <staging>/events/be_<index>.parquet (default staging: <database folder>/<system>/staging) with source='be'. Documents are Filebeat records of two kinds:
   * Kubernetes container logs (/var/log/containers/*.log) -> host = k8s node, component = container,
     tag = namespace, file = namespace/pod, line_no = byte offset in the container log
   * host syslog / auth.log (type=syslog)                  -> host = syslog hostname, component = process,
@@ -218,12 +218,17 @@ def export_index(es, index, out_dir, system):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--es", default="http://127.0.0.1:9200")
-    ap.add_argument("--staging", default=None, help="default: db/data/systems/<system>/staging")
+    ap.add_argument("--staging", default=None, help="default: <[database] folder in config.toml>/<system>/staging")
     ap.add_argument("--system", required=True, help="system number these BE logs belong to, e.g. 1064")
     ap.add_argument("--pattern", default="logstash-logs-*")
     ap.add_argument("--workers", type=int, default=8)
     a = ap.parse_args()
-    staging = Path(a.staging) if a.staging else Path(__file__).resolve().parents[1] / "data" / "systems" / a.system / "staging"
+    if a.staging:
+        staging = Path(a.staging)
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import ingest
+        staging = ingest.SYSTEMS_DIR / a.system / "staging"
     out_dir = staging / "events"
     out_dir.mkdir(parents=True, exist_ok=True)
     idx = sorted(i["index"] for i in _get(f"{a.es}/_cat/indices/{a.pattern}?format=json"))

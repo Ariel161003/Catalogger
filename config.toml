@@ -32,14 +32,14 @@ open_browser = true
 
 [database]
 # One database per system: <folder>/<system>/logs.duckdb (+ its parse cache in <folder>/<system>/staging).
-folder = 'db/data/systems'
+folder = '\\10.50.0.115\d\FCC\14.catalogger\DB'
 
 [ingest]
 # The system number is read from each folder's edge zips (system_config/<host>_effective_params.yaml,
 # host prisma-210-1064 -> system 1064). This one is used for data loaded before systems existed.
 default_system = "1064"
 
-# Share of this PC's RAM a database rebuild may use (the rest spills to db/data/tmp on disk).
+# Share of this PC's RAM a database rebuild may use (the rest spills to a temp folder on this PC's disk).
 # Without a cap a rebuild of ~90M log lines took 87 GB.
 memory_share = 0.5
 

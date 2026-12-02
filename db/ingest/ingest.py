@@ -9,7 +9,7 @@ Usage:
     python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch]
     python db/ingest/ingest.py --build-only    # rebuild tables from the staging cache, no re-parse
     python db/ingest/ingest.py --sql-only      # only re-apply db/views.sql + db/derived.sql
-Default DB: db/data/systems/<system>/logs.duckdb (staging next to it).
+Default DB: <[database] folder in config.toml>/<system>/logs.duckdb (staging next to it).
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 import zipfile
@@ -225,15 +226,16 @@ def _total_ram_bytes() -> int | None:
 
 def open_db(path: Path):
     """Writable connection with a memory cap: a rebuild of ~90M lines otherwise takes as much RAM as it can
-    (87 GB seen), which can starve the PC. Above the cap DuckDB spills to db/data/tmp on disk."""
+    (87 GB seen), which can starve the PC. Above the cap DuckDB spills to a temp folder on this PC's disk
+    (never next to the database: that may be a network share)."""
     import duckdb
     con = duckdb.connect(str(path))
     share = float(_CFG.get("ingest", {}).get("memory_share", 0.5))
     ram = _total_ram_bytes()
     if ram:
         con.execute(f"SET memory_limit = '{max(2, int(ram * share / 2**30))}GB'")
-    tmp = Path(path).parent / "tmp"
-    tmp.mkdir(exist_ok=True)
+    tmp = Path(tempfile.gettempdir()) / "catalogger-duckdb" / Path(path).parent.name
+    tmp.mkdir(parents=True, exist_ok=True)
     con.execute(f"SET temp_directory = '{tmp.as_posix()}'")
     return con
 
@@ -820,7 +822,7 @@ def apply_sql(con, default_system: str = DEFAULT_SYSTEM, pct=(5, 55)):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=DEFAULT_ROOT)
-    ap.add_argument("--db", default=None, help="database file (default: db/data/systems/<system>/logs.duckdb)")
+    ap.add_argument("--db", default=None, help="database file (default: <[database] folder>/<system>/logs.duckdb)")
     ap.add_argument("--sql-only", action="store_true", help="only re-apply views.sql + derived.sql "
                                                              "(to --system's database, or to every system's)")
     ap.add_argument("--staging", default=None, help="parquet staging dir (default: next to the database)")

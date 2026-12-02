@@ -13,11 +13,11 @@ A log database plus a web UI for the Panda system. It covers all three layers in
 The database can hold several **systems**. A system is identified by the number at the end of its edge machine names: `prisma-210-1064` and `analyzer-210-1064` are system **1064**. A system's switch and BE logs belong to that system only.
 
 - **Start screen.** The app first asks for a system number and lists the systems in the database. It only opens for a number that has data, and everything you then see is that system's. Switch with the **System ▾** button in the header. A link or a refresh that already contains `#sys=1064` opens directly.
-- **One database per system:** `db/data/systems/<system>/logs.duckdb`, with its parse cache in `db/data/systems/<system>/staging/`.
+- **One database per system:** `<db folder>/<system>/logs.duckdb`, with its parse cache in `<db folder>/<system>/staging/`. The db folder is `[database] folder` in `config.toml`: the network share `\\10.50.0.115\d\FCC\14.catalogger\DB`.
   - Opening a system reads only that system's database.
   - Several systems can be open at the same time, in different browser tabs.
   - Loading a system rebuilds only its own (small) database. Only that system is offline meanwhile; the start screen shows it as "being loaded".
-- **System settings: `db/data/systems/<system>/system.toml`.** Edit it in the Data tab (**System settings**) or by hand; a hand edit shows after a page refresh.
+- **System settings: `<db folder>/<system>/system.toml`.** Edit it in the Data tab (**System settings**) or by hand; a hand edit shows after a page refresh.
 
   ```toml
   name = "Site name"     # shown on the start screen and in the header; can be typed instead of the number
@@ -59,7 +59,7 @@ It finds the address this PC got from the DHCP server, listens only there, and o
 | `[network] recheck_ip_seconds` | `60` | If the DHCP lease changes the address, the server moves to the new one |
 | `[network] allowed_clients` | `["auto"]` | Who may connect: `"auto"` = this PC + the DHCP subnet; add IPs/CIDRs like `"10.50.0.0/16"`; `[]` = everyone. Others get "403 not allowed". |
 | `[app] open_browser` | `true` | |
-| `[database] folder` | `db/data/systems` | one sub-folder (database + parse cache) per system |
+| `[database] folder` | `\\10.50.0.115\d\FCC\14.catalogger\DB` | one sub-folder (database + parse cache) per system. A relative path is relative to the project folder |
 | `[ingest] default_root` | the share | Pre-filled in the Data tab; default for `ingest.py --root` |
 
 Any setting can be overridden for one run, e.g. `python start.py --host localhost --port 8700`. The Data tab's **Network** section shows the current addresses and allow-list.
