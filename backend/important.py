@@ -1,4 +1,5 @@
-"""The "Important logs only" filter: on the edge, only the services listed in important_services.toml.
+"""The "Important logs only" filter: on the edge, only the services listed in important_services.toml; on the
+switches, everything but the tags listed under [network] hide_tags (e.g. SSH login failures).
 
 The patterns are resolved against the components a system really has (a handful per machine), so the
 filter is a small list of (host, component) pairs to leave out, cheap on every table, instead of a regex
@@ -15,7 +16,7 @@ from catalog import BadParam
 
 PATH = Path(__file__).with_name("important_services.toml")
 _lock = threading.Lock()
-_cfg = {"mtime": None, "machines": []}
+_cfg = {"mtime": None, "machines": [], "hide_tags": []}
 _resolved: dict = {}          # (system, db stamp, cfg mtime) -> resolution
 
 
@@ -32,9 +33,10 @@ def machines() -> list[dict]:
                                 "hosts": re.compile(mc["hosts"], re.I),
                                 "services": [{"name": s.get("name") or s["match"], "match": re.compile(s["match"], re.I)}
                                              for s in mc.get("services", [])]})
-            except (tomllib.TOMLDecodeError, KeyError, re.error, TypeError) as e:
+                tags = [str(t) for t in raw.get("network", {}).get("hide_tags", [])]
+            except (tomllib.TOMLDecodeError, KeyError, re.error, TypeError, AttributeError) as e:
                 raise BadParam(f"{PATH.name}: {e}") from None
-            _cfg.update(mtime=m, machines=out)
+            _cfg.update(mtime=m, machines=out, hide_tags=tags)
             _resolved.clear()
         return _cfg["machines"]
 
@@ -74,18 +76,51 @@ def resolve(db, system: str) -> dict:
     return res
 
 
+def hidden_tags() -> list[str]:
+    """Switch syslog tags the button leaves out."""
+    machines()
+    return _cfg["hide_tags"]
+
+
+def tag_sql() -> str:
+    """WHERE condition leaving out the hidden switch tags; for tables with a `tag` column (ev, activity_minute,
+    problem_minute: NULL off the switches, so the coalesce keeps those rows)."""
+    tags = hidden_tags()
+    if not tags:
+        return "TRUE"
+    return f"coalesce(tag NOT IN ({', '.join(_lit(t) for t in tags)}), TRUE)"
+
+
+def _lit(v) -> str:
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def is_important(host: str, name: str | None) -> bool:
+    """Is this edge component (or supervised process name) one of the listed services of its machine?
+    A host of no listed kind of machine keeps everything (as in resolve)."""
+    m = next((m for m in machines() if m["hosts"].search(host or "")), None)
+    return m is None or bool(name) and any(s["match"].search(name) for s in m["services"])
+
+
 def hidden(db, system: str) -> set[tuple[str, str]]:
     """The (host, component) pairs the button leaves out: for filtering rows that are already grouped."""
     return {(h["host"], c) for h in resolve(db, system)["hosts"] for c in h.get("hidden", [])}
 
 
+def edge_sql(db, system: str) -> str:
+    """WHERE condition: everything but the edge services the button leaves out (no switch tag filter)."""
+    hidden = [f"({_lit(h['host'])}, {_lit(c)})" for h in resolve(db, system)["hosts"] for c in h.get("hidden", [])]
+    return f"coalesce((host, component) NOT IN (SELECT * FROM (VALUES {', '.join(hidden)})), TRUE)" if hidden else "TRUE"
+
+
 def sql(db, system: str) -> str:
-    """WHERE condition: non-edge rows, plus the important edge services. Literal values (from the
-    database itself, quoted), so it can be dropped into any query without extra parameters."""
-    q = lambda v: "'" + str(v).replace("'", "''") + "'"   # noqa: E731
-    hidden = [f"({q(h['host'])}, {q(c)})" for h in resolve(db, system)["hosts"] for c in h.get("hidden", [])]
-    if not hidden:
-        return "TRUE"
+    """WHERE condition: BE rows, switch rows but the hidden tags, and the important edge services. Literal
+    values (from the database itself or the settings file, quoted), so it can be dropped into any query with
+    host / component / tag columns, without extra parameters."""
+    hidden = [f"({_lit(h['host'])}, {_lit(c)})" for h in resolve(db, system)["hosts"] for c in h.get("hidden", [])]
     # "not one of the hidden edge (host, component) pairs": a hash anti-join, fast on every table, and it
     # uses only stored columns (switch / BE hosts are never in the list). coalesce: a NULL component is kept.
-    return f"coalesce((host, component) NOT IN (SELECT * FROM (VALUES {', '.join(hidden)})), TRUE)"
+    parts = [f"coalesce((host, component) NOT IN (SELECT * FROM (VALUES {', '.join(hidden)})), TRUE)"] if hidden else []
+    if hidden_tags():
+        parts.append(tag_sql())
+    return " AND ".join(parts) or "TRUE"

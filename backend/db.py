@@ -25,6 +25,7 @@ class Database:
         self._lock = threading.RLock()
         self.unavailable_reason: str | None = None
         self.skew_pad = dt.timedelta(hours=12)
+        self._tables: set[str] | None = None     # table names of the open (read-only) database
 
     # -- lifecycle ---------------------------------------------------------
     def open(self):
@@ -45,6 +46,7 @@ class Database:
             if self._con is not None:
                 self._con.close()
                 self._con = None
+            self._tables = None
             self.unavailable_reason = reason
 
     def cursor(self) -> duckdb.DuckDBPyConnection:
@@ -78,6 +80,12 @@ class Database:
     def records(self, sql: str, args=()) -> list[dict]:
         r = self.query(sql, args)
         return [dict(zip(r["columns"], row)) for row in r["rows"]]
+
+    def has_table(self, name: str) -> bool:
+        """Whether the database has this table (read once per connection: it is read-only)."""
+        if self._tables is None:
+            self._tables = {r[0] for r in self.query("SELECT table_name FROM duckdb_tables()")["rows"]}
+        return name in self._tables
 
     def scalar(self, sql: str, args=()):
         r = self.query(sql, args)

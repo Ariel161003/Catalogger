@@ -6,7 +6,7 @@ A log database plus a web UI for the Panda system. It covers all three layers in
 |---|---|---|
 | network | Juniper switches (AMI, RAM, pele) | `SW-logs\*.log` PuTTY captures |
 | edge | Analyzer (`Ana`) and Interrogator (`Int`) machines | `Ana\extracted_logs_*.zip`, `Int\extracted_logs_*.zip` |
-| backend | BE Kubernetes cluster | Elasticsearch snapshot in `BE\`, exported with `be_export.py` |
+| backend | BE Kubernetes cluster | the BE's Elasticsearch snapshot folder (e.g. `BE LOGS\`), loaded like the rest |
 
 ### Systems
 
@@ -34,7 +34,7 @@ The database can hold several **systems**. A system is identified by the number 
   - **Never changed by loads,** so it survives rebuilds.
   - **Edge logs** are always part of a system.
 - **The SQL tab** runs against the open system's database. Every table also keeps a `system` column.
-- **When loading,** the system number is read from the edge zips themselves (`system_config/<host>_effective_params.yaml`). Load one system per folder. `--system` overrides the detected number, and `be_export.py --system 1064` is required for BE logs.
+- **When loading,** the system number is read from the edge zips themselves (`system_config/<host>_effective_params.yaml`). Load one system per folder. `--system` overrides the detected number. A folder with no edge export (only switch captures or a BE snapshot) is loaded into the system that is open in the app (`--fallback-system` / `--system` on the command line).
 - **Loading one system never removes another system's data.**
 
 ## Run it
@@ -72,11 +72,13 @@ Networking notes:
 ## What's in the UI
 
 - **Important logs only** (a checkbox next to "Hide known noise" in Timeline, Critical events and Events, and next to "Ignore BIT checks" in the Report; one setting for all of them, remembered per browser)
-  - Shows only the key edge services.
-    - On the Int: decimator, UDP forwarder sender, peripherals, preprocessor, supervisor, RabbitMQ and the recorders.
-    - On the Ana: collector, externalizer, forwarder_analyser, heatmap recorder, ml_algo_alerts, ml_algo_heatmaps, supervisor, RabbitMQ and the UDP forwarder receiver.
-  - Switch and BE logs are not affected.
-  - The list is in `backend/important_services.toml`. Each kind of machine is recognised by its host name, and each service by a pattern, so small naming differences between systems still match.
+  - Shows only the key edge services: the detection data path, fiber to alert, plus the Int broker and recorder.
+    - On the Int: peripherals, preprocessor, decimator_f16, UDP forwarder sender (or forwarder_analyser on systems without the UDP diode), prp_recorder and RabbitMQ.
+    - On the Ana: UDP forwarder receiver, ml_algo_heatmaps, ml_algo_alerts, collector and externalizer.
+    - The supervisor's restart lines count for the process they are about, and cold starts and AMQP availability changes always count.
+  - On the switches it hides only the tags listed under `[network] hide_tags`: SSH login failures (`SSHD_LOGIN_FAILED`), which are logged as errors but don't affect how the network works.
+  - BE logs are not affected.
+  - The lists are in `backend/important_services.toml`. Each kind of machine is recognised by its host name, and each service by a pattern, so small naming differences between systems still match.
   - Hovering over the checkbox shows what it keeps on the open system, and which listed services that system doesn't have.
   - An edge machine of an unknown kind keeps all its services.
 
@@ -95,7 +97,25 @@ Networking notes:
   - A map of the system in signal order: Edge → Network → Backend.
   - Covers the From – To range at the top of the page, the same range as the timeline: zoom the timeline to narrow it.
   - Each host shows the components that logged errors, or that went silent (logged regularly before the window, nothing during it). Hosts with no logs in the window are marked.
-  - Click a layer, host or component to filter the list below. The list groups the events by message shape; click a row to see the raw lines.
+  - Click a layer, host or component to filter the Edge timeline below it to that selection (✕ next to the timeline title clears it). The interrogator card's LR communication errors are logged below ERROR level but count as errors on the map, as on the timeline.
+  - **Edge timeline** (below the map): the errors of the Ana / Int machines in the From – To range, in time order (warnings too with *Include warnings*). It follows the map's selection. The lines of the important services (the list above) come first, under ★ Important services, then the other edge services; each part in time order.
+    - Repeats of one message on one component collapse into one line ("×N · until …"). The gap is 10 min for a day, longer for longer ranges, at most 2 h. A multi-line report (RabbitMQ crash report, C++ exception) is one line.
+    - It follows the **pz-log-investigator** method (`pz-edge-ai/.claude/agents/pz-log-investigator.md`). Each line has a category badge (`backend/investigator.toml`: crash, hardware, network share, AMQP / RabbitMQ, BIT, Telegraf, fiber state, config debt, recovery, noise). Hard breaks are shown in bold.
+    - It also shows:
+      - process stops and restarts (↻, with exit code and stop reason), a **crash loop** (3+ crashes an hour) and a **cold start** (⏻, 5+ processes started within a minute: reboot or supervisor restart)
+      - AMQP availability DOWN / UP (⇅, max retries; the first DOWN of the day is flagged), Smart Recorder Start (several within 10 min = recorder restart loop), and laser-receiver errors with how often they recurred that day
+    - Times are UTC, followed by the edge machines' local time (the zone the loader read their logs in).
+    - **Click a line for a first root-cause analysis:** everything that happened *upstream* of that service from 15 min before to 5 min after, each with its distance in hops. The dependency graph is `backend/dependencies.toml`, taken from the pz configuration, edge + network only (so the switches and their reboots still show up as upstream causes); services the system doesn't run are skipped.
+      - Messages already logged at a similar rate in the hour before are listed as *background* and never taken as the cause.
+      - The analysis follows the investigator's steps:
+        - **Trigger:** the first new upstream event.
+        - **Root cause:** the strongest evidence. Hardware / network share beats a crash or cold start, which beats an error, which beats AMQP stress. Symptoms (BIT, Telegraf, silences) and config debt don't count.
+        - **Symptoms**, **Consequence** (services that went quiet, the event itself) and **Recovery** (AMQP UP, BIT ok again, the process started again, the last error, looked for up to an hour after).
+        - **Other candidates**, ranked, and the symptoms the root cause can't explain.
+        - It is a hint, not a verdict.
+      - Restarts of other services on the same machine are listed as "same machine": a client restarting shows up as broker errors.
+      - Click a line there to open its raw logs.
+    - Read from the `problem_minute` summary table, so it is fast for any range. A database built before this table existed gets it once, when the server starts (about 1–2 minutes).
 - **Report**
   - A summary of the problems in the From – To range, for someone who doesn't know the logs. It starts with a verdict (problems found / needs attention / looks healthy) and the state of each layer.
   - Each finding says **what it means** and gives a **suggestion** of what to check, with the machines, components, times and example lines. **Show events** opens its lines; **Show on timeline** zooms to it.
@@ -104,9 +124,15 @@ Networking notes:
     - machines that stopped logging. A stretch in which *no* machine logged is reported once, as probably missing logs or a site-wide outage;
     - components that went silent;
     - error bursts. A burst in several layers at the same time is a warning, with the layer where it started.
-  - Errors no rule recognises are listed as "without a known explanation". Known-harmless messages are only counted.
+  - Layout, top to bottom:
+    1. the verdict and the state of each layer;
+    2. **BIT** over the whole range, for Int, Ana and the edge as a whole (red when either is red): verdicts with errors, total time red, number of red stretches, the longest red stretch and the error codes. Red = a BIT verdict with errors, as on the timeline's BIT strip; a red stretch goes on over gaps of up to 3 min without a BIT result, and an OK verdict ends it;
+    3. **Edge** (always the ★ important services of `backend/important_services.toml`), **Switches** and **BE**, each with its number of critical and error messages, a table per service / switch, the critical and error messages grouped by shape (click one for its lines), and that layer's critical findings. A multi-line report (RabbitMQ crash report, exception dump: lines of one component with the same severity starting in the same second) counts once, as on the Critical events timeline. The interrogator card's LR communication errors count as errors;
+    4. **Warnings**: the warning findings, and the warnings no rule explains;
+    5. "Worth knowing" and the known-harmless messages (only counted), closed.
   - **Copy as text** gives a plain-text version for a ticket or email.
-  - **Export HTML** downloads the report as one standalone `.html` file with **critical findings and warnings only** (no "Worth knowing", unexplained errors/warnings or harmless messages; styles inlined, critical findings open, warnings collapsed to one line until clicked, in-app buttons removed) that opens in any browser without the server: `catalogger-report-<system>-<from>-<to>.html`.
+  - **Export HTML** downloads the report as one standalone `.html` file: the report without "Worth knowing", the harmless messages and the rules footer, plus a **snapshot of the main Timeline** (its current grouping and filters, for the report's range, with the BIT strip) under the header. Styles are inlined, critical findings open, warnings collapsed to one line, in-app buttons removed; it opens in any browser without the server: `catalogger-report-<system>-<from>-<to>.html`.
+  - **Important logs only** in the Report leaves out the hidden switch tags (failed SSH logins); the Edge part is the important services either way.
   - **Ignore BIT checks** (here and in Critical events; one setting, remembered per browser, off by default) leaves out the built-in test processes (`bit_status`, `bit_test`, `bit_system`, `*_bit`) and supervisor's lines about them. The report header then shows how many BIT warning/error lines were left out.
   - Reports are cached until the database or the rules file changes. A week of logs takes about 8 s on the largest system.
   - **Teaching it new messages:** add a `[[rule]]` to `backend/report_rules.toml`; the format is explained at the top of the file. The server re-reads the file by itself; just refresh the tab.
@@ -176,7 +202,8 @@ ui/                index.html, app.js, charts.js, style.css (plain JS, no build 
 db/
   ingest/ingest.py parse raw logs -> parquet staging -> DuckDB tables
   ingest/parsers.py  one parser per log format (+ credential masking)
-  ingest/be_export.py  BE: restored Elasticsearch snapshot -> staging
+  ingest/be_snapshot.py  BE: snapshot folder -> private Elasticsearch on this PC -> restore -> staging
+  ingest/be_export.py  BE: restored Elasticsearch index -> parquet (used by be_snapshot.py)
   views.sql        views + stored columns (t, sev, noise); re-run after changing rules
   derived.sql      summary tables the UI reads (activity_minute, bit_minute, switch_boots, component_status, systems)
   example_queries.sql
@@ -202,7 +229,7 @@ python db/ingest/ingest.py --root "\\10.50.0.38\d\Sites\Panda\operations\2026-11
 | Switch capture | a file that starts with a PuTTY header, with any name (`50.0.0.250`, `50.0.0.250.log`, ...). It may hold the live log (`show log messages`) and older rotated ones (`show log messages.0.gz`, `.1.gz`, ...). Besides the syslog lines, the output of `show system uptime` and `show chassis routing-engine` is read: boot time, reboot reason, switch clock. |
 | Pulse alerts | a `*alert*.csv` file |
 | Heatmap recordings | an `HM` folder (sub-folders with `*-info.json` + `*.prp2`) |
-| BE snapshot | an Elasticsearch snapshot folder. It is reported but not loaded: it needs the restore + `be_export.py` step. |
+| BE snapshot | an Elasticsearch snapshot folder (`index.latest` / `index-N` + `indices\`). Read through a private Elasticsearch 8.5.1 that the loader installs once under `es\` (download, about 380 MB), starts on localhost:9250, and stops again (`[be]` in config.toml). Only days not loaded yet, or cut short in an earlier snapshot, are read. |
 
 `--dry-run` lists what was found, the system number, and what would be parsed, without loading anything. If nothing is found, the loader stops with an error and the database is not touched. Unrecognised files are listed as "not recognised".
 
@@ -227,7 +254,7 @@ Notes on adding data:
   - `--parse-only` parses without touching the database, so it can run while the server is up.
   - `--build-only` adds the new parsed files to that system's database (`--build-only --full`: rebuilds it from all of them). From the command line, that system is unavailable in the app meanwhile; the Data tab handles this for you.
 - **Rules changed.** After editing `host_clock`, `sev_of` / `is_noise` in `views.sql`, or `derived.sql`, run `python db/ingest/ingest.py --sql-only`; the Data tab's "Refresh summaries" does the same. Incremental loads use the rules as they were last applied, so apply new rules this way.
-- **BE logs** need the Elasticsearch restore first; see `docs/LOG_ANALYSIS_REFERENCE.md` §7.
+- **BE logs** load like the rest (tick "BE (k8s)" in the Data tab). On the command line on its own: `python db/ingest/be_snapshot.py --repo "<BE folder>" --system <n>`, then `ingest.py --system <n> --build-only`. Details: `docs/LOG_ANALYSIS_REFERENCE.md` §7.
 
 ### Known limitations / next steps
 

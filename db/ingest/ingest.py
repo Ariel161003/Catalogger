@@ -6,7 +6,8 @@ Stage 2: DuckDB loads the Parquet into tables, normalises timestamps to UTC,
 and loads the side data (alerts CSV, prp2 recording metadata, config files).
 
 Usage:
-    python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch]
+    python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch,be]
+BE Elasticsearch snapshot folders are read through a private, temporary Elasticsearch (be_snapshot.py).
     python db/ingest/ingest.py --build-only    # rebuild tables from the staging cache, no re-parse
     python db/ingest/ingest.py --sql-only      # only re-apply db/views.sql + db/derived.sql
 Default DB: <[database] folder in config.toml>/<system>/logs.duckdb (staging next to it).
@@ -320,7 +321,7 @@ class Found:
     switch_logs: list = field(default_factory=list)   # Path (PuTTY captures)
     alerts: list = field(default_factory=list)        # Path (pulse alert CSV exports)
     hm: list = field(default_factory=list)            # Path (folders of prp2 recordings)
-    be_snapshots: list = field(default_factory=list)  # Path (Elasticsearch snapshot repos: need be_export.py)
+    be_snapshots: list = field(default_factory=list)  # Path (BE Elasticsearch snapshot repos: be_snapshot.py)
     skipped: list = field(default_factory=list)       # Path (not recognised)
 
 
@@ -512,8 +513,7 @@ def report(found: Found, root: Path):
     for p in found.hm:
         print(f"  recordings   {rel(p)}", flush=True)
     for p in found.be_snapshots:
-        print(f"  BE snapshot  {rel(p)}  -> not loaded automatically: restore it in Elasticsearch and run "
-              f"db/ingest/be_export.py --system <n> (see docs)", flush=True)
+        print(f"  BE snapshot  {rel(p)}  (Kubernetes + host logs of the backend)", flush=True)
     if found.skipped:
         shown = ", ".join(rel(p) for p in found.skipped[:15])
         print(f"  not recognised ({len(found.skipped)}): {shown}{' ...' if len(found.skipped) > 15 else ''}", flush=True)
@@ -827,7 +827,7 @@ def main():
                                                              "(to --system's database, or to every system's)")
     ap.add_argument("--staging", default=None, help="parquet staging dir (default: next to the database)")
     ap.add_argument("--workers", type=int, default=min(24, os.cpu_count() or 4))
-    ap.add_argument("--only", default="ana,int,switch")
+    ap.add_argument("--only", default="ana,int,switch,be")
     ap.add_argument("--system", default=None, help="system number of the folder (default: read from the edge zips)")
     ap.add_argument("--fallback-system", default=None,
                     help="system to use when the folder has no edge export to read it from (e.g. switch logs only)")
@@ -864,7 +864,8 @@ def main():
     report(found, root)
     system = detect_system(found, a.system)
     hosts = sorted({c.host for c in found.exports if c.host})
-    if not system and a.fallback_system and (found.switch_logs or found.alerts):
+    be_repos = found.be_snapshots if "be" in only else []
+    if not system and a.fallback_system and (found.switch_logs or found.alerts or be_repos):
         system = str(a.fallback_system)
         print(f"system {system}: no edge export in this folder to read the system number from, so it is loaded "
               f"into the system that is open", flush=True)
@@ -874,12 +875,13 @@ def main():
         progress("found", 0, f"System {system}", system=system)
     db = Path(a.db).resolve() if a.db else system_db(system or "unknown")
     staging = Path(a.staging) if a.staging else db.parent / "staging"
-    tasks, configs, manifest = plan(found, staging, only, a.switch_tz, system)
-    if not manifest and not a.build_only:
+    tasks, configs, manifest = plan(found, staging, only, a.switch_tz, system or "")   # no system: refused below
+    if not manifest and not be_repos and not a.build_only:
         # nothing to load: stop here instead of rebuilding the whole database for nothing
         sys.exit(f"ERROR: nothing to load in {root}. Looked in all sub-folders for edge exports (zip or "
-                 f"unzipped folders with prisma_logs/ and system_config/) and switch PuTTY captures.")
-    if manifest and not system:
+                 f"unzipped folders with prisma_logs/ and system_config/), switch PuTTY captures and BE "
+                 f"Elasticsearch snapshot folders (index.latest + indices/).")
+    if (manifest or be_repos) and not system:
         sys.exit(f"ERROR: could not find the system number in {root} (no system_config/*_effective_params.yaml "
                  f"in the Ana/Int exports); pass --system <number>")
     if not a.force:   # incremental: files parsed by an earlier run are reused
@@ -894,6 +896,8 @@ def main():
         from collections import Counter
         for (src, comp), n in sorted(Counter((t["source"], t["component"]) for t in tasks).items()):
             print(f"  {src:6s} {comp:32s} {n:4d} files")
+        for p in be_repos:
+            print(f"  be     BE snapshot {p} (restored and exported on a real run)")
         return
 
     if not a.build_only:
@@ -922,6 +926,22 @@ def main():
                     print(f"FAILED {t['file']}\n{traceback.format_exc()}", flush=True)
         if failed:
             print(f"{len(failed)} files failed: {failed}", flush=True)
+        # BE snapshots last: their Elasticsearch needs memory the parse workers above were using
+        be_failed = []
+        for p in be_repos:
+            print(f"BE snapshot {p}", flush=True)
+            try:
+                import be_snapshot
+                be_snapshot.load(p, system, staging, force=a.force)
+            except SystemExit as e:           # its own ERROR: message; the rest of the folder still loads
+                be_failed.append(str(e.code).removeprefix("ERROR: "))
+            except Exception as e:  # noqa: BLE001
+                be_failed.append(f"{type(e).__name__}: {e}")
+                print(traceback.format_exc(), flush=True)
+        if be_failed:
+            if not manifest:                  # the BE snapshot was all there was to load
+                sys.exit(f"ERROR: BE snapshot not loaded: {'; '.join(be_failed)}")
+            print(f"WARNING: BE snapshot not loaded (the other logs are): {'; '.join(be_failed)}", flush=True)
     if a.parse_only:
         print("parse-only: staging updated, database not touched", flush=True)
         return

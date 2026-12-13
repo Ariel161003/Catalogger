@@ -21,6 +21,8 @@ LAYERS = ["network", "edge", "backend"]
 # supervisor's own lines about those processes ("process 'bit_test' stopped ...") and needs `message`.
 NOT_BIT = r"NOT (component ILIKE 'bit\_%' ESCAPE '\' OR component ILIKE '%\_bit' ESCAPE '\')"
 NOT_BIT_EV = NOT_BIT + r" AND NOT (component = 'supervisor' AND regexp_matches(message, 'process ''(bit_\w+|\w+_bit)'''))"
+# the same for problem_minute / marker_minute, whose supervisor lines name the process in `subject`
+NOT_BIT_PM = NOT_BIT + r" AND NOT coalesce(regexp_matches(subject, '^bit_|_bit$'), FALSE)"
 
 
 class BadParam(ValueError):
