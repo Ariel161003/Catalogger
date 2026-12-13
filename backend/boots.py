@@ -15,7 +15,7 @@ _REASON = re.compile(r"last reboot reason: (.+)$", re.I)
 
 
 def has_table(db) -> bool:
-    return bool(db.scalar("SELECT count(*) > 0 FROM duckdb_tables() WHERE table_name = 'switch_boots'"))
+    return db.has_table("switch_boots")
 
 
 def per_switch(db, system: str) -> list[dict]:

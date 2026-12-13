@@ -26,7 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from catalog import (BY_ID, CATALOG, LAYERS, NOT_BIT, NOT_BIT_EV, SEVERITIES, BadParam, Where,  # noqa: E402
+from catalog import (BY_ID, CATALOG, LAYERS, NOT_BIT, NOT_BIT_PM, SEVERITIES, BadParam, Where,  # noqa: E402
                      parse_int, parse_ts)
 from db import ROOT, Database, DbUnavailable  # noqa: E402
 import config  # noqa: E402
@@ -35,6 +35,7 @@ import report  # noqa: E402
 import sysconfig  # noqa: E402
 import important  # noqa: E402
 import boots  # noqa: E402
+import rca  # noqa: E402
 
 UI_DIR = ROOT / "ui"
 INGEST = ROOT / "db" / "ingest" / "ingest.py"
@@ -111,7 +112,7 @@ def api_important(q):
     """Which edge services the "Important logs only" button keeps, per machine (and listed ones not found)."""
     system, db = sys_db(q)
     r = important.resolve(db, system)
-    return {"hosts": r["hosts"], "file": important.PATH.name}
+    return {"hosts": r["hosts"], "hide_tags": important.hidden_tags(), "file": important.PATH.name}
 
 
 def data_range(system):
@@ -189,7 +190,7 @@ def api_bit_status(q):
         raise BadParam("'to' must be after 'from'")
     bucket = pick_bucket(start, end, q)
     verdicts = ", ".join("'" + v + "'" for v in BIT_VERDICTS)
-    if db.scalar("SELECT count(*) > 0 FROM duckdb_tables() WHERE table_name = 'bit_minute'"):
+    if db.has_table("bit_minute"):
         # summary table built with the others (db/derived.sql): instant
         w = Where(system=q).time(start, end, col="minute", raw=None).add(f'"of" IN ({verdicts})')
         r = db.query(f"""
@@ -247,16 +248,10 @@ def api_timeline(q):
 
 def api_critical(q):
     """Critical events between `from` and `to` (the UI's timeline range; default: the whole data), per
-    layer/host/component, plus components that went silent and the events themselves grouped by message shape.
+    layer/host/component, plus components that went silent.
     `minutes` (last N minutes before `to`) is still accepted when `from` is not given."""
     system, db = sys_db(q)
-    lo, hi = data_range(system)
-    end = parse_ts(q.get("to")) or hi
-    start = parse_ts(q.get("from"))
-    if start is None:
-        start = end - dt.timedelta(minutes=parse_int(q.get("minutes"), 60, 1, 60 * 24 * 90)) if q.get("minutes") else lo
-    if start >= end:
-        raise BadParam("'from' must be before 'to'")
+    start, end = _crit_window(q, system)
     minutes = max(1, round((end - start).total_seconds() / 60))
     min_sev = "WARNING" if q.get("warnings") == "1" else "ERROR"
     hide_noise = q.get("hide_noise", "1") != "0"
@@ -283,6 +278,7 @@ def api_critical(q):
                min(minute) AS first_seen, max(minute) AS last_seen
         FROM activity_minute {w.sql} GROUP BY ALL
         ORDER BY critical DESC, errors DESC, warnings DESC""", w.args)
+    _add_card_errors(db, system, start, end, nodes, shown, imp)
 
     # every known host, and whether it logged anything in the window
     hosts = db.records("""
@@ -303,28 +299,71 @@ def api_critical(q):
         ORDER BY p.layer, p.host, p.component""",
         [system, start - dt.timedelta(minutes=lookback), start, system, start, end, system, start, end, minutes, lookback])
 
-    # the events, grouped by message shape (numbers / ids masked)
-    we = Where(db.skew_pad, q).time(start, end).add("NOT is_echo").min_sev(min_sev)
-    if hide_noise:
-        we.add("NOT noise")
-    if no_bit:
-        we.add(NOT_BIT_EV)
-    we.add(f"layer IN ({', '.join('?' * len(shown))})", *shown)
-    # "important" filters the grouped rows here, not the millions of lines in SQL (much faster)
-    drop = important.hidden(db, system) if imp else set()
-    events = db.query(f"""
-        SELECT max(t) AS last_seen, layer, host, component, sev,
-               sum(coalesce(repeat_count, 1)) AS n, min(t) AS first_seen,
-               any_value(left(message, 400)) AS example
-        FROM ev {we.sql}
-        GROUP BY layer, host, component, sev, msg_template(message)
-        ORDER BY sev_rank(sev) DESC, last_seen DESC
-        {"" if drop else "LIMIT 500"}""", we.args)
-    if drop:
-        hi, ci = events["columns"].index("host"), events["columns"].index("component")
-        events["rows"] = [r for r in events["rows"] if (r[hi], r[ci]) not in drop][:500]
     return {"from": fmt(start), "to": fmt(end), "minutes": minutes, "min_sev": min_sev,
-            "nodes": nodes, "hosts": hosts, "silent": silent, "events": events}
+            "nodes": nodes, "hosts": hosts, "silent": silent}
+
+
+def _add_card_errors(db, system, start, end, nodes, shown, imp):
+    """The interrogator card's "non fatal error: LR COMMUNICATION ERROR" lines are logged below ERROR level, so
+    activity_minute leaves them out, but the Edge timeline shows them (hardware markers): count them as
+    errors on the map too, so a component on the timeline has a chip."""
+    if "edge" not in shown or not db.has_table("marker_minute"):
+        return
+    rows = db.records("""
+        SELECT host, component, sum(n) AS n, min(minute) AS first_seen, max(minute) AS last_seen
+        FROM marker_minute WHERE system = ? AND subject = 'lr_comm' AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP))
+          AND minute <= ? GROUP BY ALL""", [system, start, end])
+    by = {(n["host"], n["component"]): n for n in nodes if n["layer"] == "edge"}
+    for r in rows:
+        if imp and not important.is_important(r["host"], r["component"]):
+            continue
+        n = by.get((r["host"], r["component"]))
+        if n is None:
+            n = by[(r["host"], r["component"])] = dict(layer="edge", host=r["host"], component=r["component"], critical=0,
+                                                       errors=0, warnings=0, first_seen=r["first_seen"], last_seen=r["last_seen"])
+            nodes.append(n)
+        else:
+            n["first_seen"], n["last_seen"] = min(n["first_seen"], r["first_seen"]), max(n["last_seen"], r["last_seen"])
+        n["errors"] += r["n"]
+        n["card_errors"] = r["n"]
+    nodes.sort(key=lambda n: (-n["critical"], -n["errors"], -n["warnings"]))
+
+
+def _crit_window(q, system):
+    """From / To of the Critical events tab (default: all the data; `minutes` before `to` when no `from`)."""
+    lo, hi = data_range(system)
+    end = parse_ts(q.get("to")) or hi
+    start = parse_ts(q.get("from"))
+    if start is None:
+        start = end - dt.timedelta(minutes=parse_int(q.get("minutes"), 60, 1, 60 * 24 * 90)) if q.get("minutes") else lo
+    if start >= end:
+        raise BadParam("'from' must be before 'to'")
+    return start, end
+
+
+def api_critical_timeline(q):
+    """The Critical events timeline: errors (warnings with warnings=1) between `from` and `to` in time order,
+    repeats of one message on one component collapsed, plus process restarts. Edge machines only (the
+    drill-in still looks at the switches upstream of them)."""
+    system, db = sys_db(q)
+    start, end = _crit_window(q, system)
+    r = rca.timeline(db, system, start, end, min_sev="WARNING" if q.get("warnings") == "1" else "ERROR",
+                     hide_noise=q.get("hide_noise", "1") != "0", no_bit=q.get("ignore_bit") == "1",
+                     imp_sql=important_sql(q, system, db), layers=rca.TIMELINE_LAYERS)
+    return rca.jsonable(dict(r, **{"from": fmt(start), "to": fmt(end)}))
+
+
+def api_rca(q):
+    """Root-cause drill-in for one timeline line: the upstream services' events from `before` minutes
+    before `t` to `after` minutes after it (dependency graph: backend/dependencies.toml)."""
+    system, db = sys_db(q)
+    at = parse_ts(q.get("t"))
+    if at is None or not q.get("host") or not q.get("component"):
+        raise BadParam("needs t, host and component")
+    return rca.jsonable(rca.drill(db, system, q.get("layer") or "edge", q["host"], q["component"], at,
+                     kind=q.get("kind") or "problem", tpl=q.get("tpl") or None, before=parse_int(q.get("before"), 15, 1, 240), after=parse_int(q.get("after"), 5, 0, 120),
+                     hide_noise=q.get("hide_noise", "1") != "0", no_bit=q.get("ignore_bit") == "1",
+                     layers=tuple(sysconfig.layers(settings_of(system)))))
 
 
 def api_report(q):
@@ -335,9 +374,14 @@ def api_report(q):
     start, end = parse_ts(q.get("from")) or lo, parse_ts(q.get("to")) or hi
     if start >= end:
         raise BadParam("'from' must be before 'to'")
-    return report.build(db, system, start, end, ignore_bit=q.get("ignore_bit") == "1",
-                        layers=tuple(sysconfig.layers(settings_of(system))), extra_sql=important_sql(q, system, db),
-                        drop=frozenset(important.hidden(db, system)) if q.get("important") == "1" else frozenset())
+    # the report's Edge part always covers the important services only (important_services.toml); the
+    # "Important logs only" box adds the switch filter (hidden tags such as failed SSH logins)
+    imp = q.get("important") == "1"
+    extra = important.edge_sql(db, system) + (f" AND {important.tag_sql()}" if imp else "")
+    r = report.build(db, system, start, end, ignore_bit=q.get("ignore_bit") == "1",
+                     layers=tuple(sysconfig.layers(settings_of(system))), extra_sql=extra,
+                     drop=frozenset(important.hidden(db, system)), ev_sql=important.tag_sql() if imp else None)
+    return {**r, "important": imp}
 
 
 def api_system_settings(body):
@@ -464,12 +508,12 @@ class IngestJob:
         mode = body.get("mode") or "full"
         if mode not in ("full", "build", "sql"):
             raise BadParam("mode must be full, build or sql")
-        only = body.get("only") or "ana,int,switch"
+        only = body.get("only") or "ana,int,switch,be"
         if not re.fullmatch(r"[a-z,]+", only):
             raise BadParam("bad 'only'")
         root = (body.get("root") or "").strip()
         if mode != "sql" and not root:
-            raise BadParam("give the folder that holds Ana / Int / SW-logs")
+            raise BadParam("give the folder that holds Ana / Int / SW-logs / BE logs")
         if mode != "sql" and not Path(root).exists():
             raise BadParam(f"folder not reachable from the server: {root}")
         with self.lock:
@@ -548,6 +592,7 @@ def fmt(v):
 
 
 GET_ROUTES = {"/api/systems": api_systems, "/api/meta": api_meta, "/api/timeline": api_timeline, "/api/critical": api_critical,
+              "/api/critical_timeline": api_critical_timeline, "/api/rca": api_rca,
               "/api/report": api_report, "/api/bit_status": api_bit_status, "/api/switch_boots": api_switch_boots, "/api/important": api_important,
               "/api/events": api_events, "/api/context": api_context, "/api/catalog": api_catalog,
               "/api/ingest": lambda q: JOB.status()}
@@ -789,7 +834,12 @@ class Network:
 
 
 # summary tables added after the first databases were built: created once, on start-up, if missing
-LATER_SUMMARIES = {"bit_minute": "the BIT status table", "switch_boots": "the switch reboot table"}
+LATER_SUMMARIES = {"bit_minute": "the BIT status table", "switch_boots": "the switch reboot table",
+                   "problem_minute": "the critical-events timeline table",
+                   "marker_minute": "the timeline markers table (AMQP availability, recorder starts)",
+                   "activity_minute": "the per-minute activity table"}
+# summary tables that gained a column later: rebuilt once if a database's copy doesn't have it
+LATER_COLUMNS = {"activity_minute": "tag", "problem_minute": "tag"}   # switch tag ("Important logs only")
 
 
 def add_summaries(path: Path, tables: list[str]):
@@ -825,9 +875,11 @@ def upgrade_database(path: Path, default_system: str):
                                  + (SELECT count(*) FROM information_schema.columns
                                     WHERE table_name = 'events' AND column_name = 'system')""").fetchall()[0][0] == 2
         have = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+        cols = {r for r in con.execute("SELECT table_name, column_name FROM information_schema.columns").fetchall()}
     finally:
         con.close()
-    missing = [t for t in LATER_SUMMARIES if t not in have]
+    missing = [t for t in LATER_SUMMARIES if t not in have
+               or (t in LATER_COLUMNS and (t, LATER_COLUMNS[t]) not in cols)]
     if ok and missing:
         add_summaries(path, missing)
     if ok:

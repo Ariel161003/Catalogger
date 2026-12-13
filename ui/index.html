@@ -109,7 +109,7 @@
       <label class="check" title="Leave out the built-in test processes (bit_status, bit_test, bit_system, *_bit) and supervisor's lines about them"><input type="checkbox" class="bit-toggle" id="cr-bit"> Ignore BIT checks</label>
     </div>
     <div id="cr-map" class="flowmap"></div>
-    <div class="card" id="cr-list"></div>
+    <div class="card" id="cr-tl"></div>
   </section>
 
   <!-- ======================= REPORT -->
@@ -204,8 +204,8 @@ ORDER BY n DESC</textarea>
       <h2>Add data</h2>
       <div class="sub" style="margin-bottom:10px">
         Point at any folder with one system's logs. Its sub-folders are searched too, and each item is recognised by
-        what it contains: edge exports (zipped or unzipped, any name), switch PuTTY captures, alert CSVs and heatmap
-        recordings. The system number is read from the logs. Files loaded before are skipped. Reading the files
+        what it contains: edge exports (zipped or unzipped, any name), switch PuTTY captures, BE Elasticsearch
+        snapshot folders (the BE's Kubernetes logs), alert CSVs and heatmap recordings. The system number is read from the logs. Files loaded before are skipped. Reading the files
         runs while the app keeps working. Then only the new files are added to this system's database: it is offline for seconds to a couple of minutes (Rebuild everything: a full rebuild, several minutes).
       </div>
       <div class="filters">
@@ -215,6 +215,7 @@ ORDER BY n DESC</textarea>
           <label class="check"><input type="checkbox" class="in-src" value="ana" checked> Ana</label>
           <label class="check"><input type="checkbox" class="in-src" value="int" checked> Int</label>
           <label class="check"><input type="checkbox" class="in-src" value="switch" checked> Switches</label>
+          <label class="check" title="BE Kubernetes + host logs: the BE's Elasticsearch snapshot folder (index.latest, indices/, snap-*.dat). Read through a temporary Elasticsearch on this PC (downloaded once, about 380 MB). Only days not loaded before are read."><input type="checkbox" class="in-src" value="be" checked> BE (k8s)</label>
         </div></div>
         <label class="check" style="padding-bottom:6px"><input type="checkbox" id="in-force"> Re-parse everything</label>
         <label class="check" style="padding-bottom:6px" title="Normally a load only adds the new files to the database (seconds to a couple of minutes). This rebuilds the whole database from every file loaded so far (10+ minutes for a big system); Re-parse everything does it too."><input type="checkbox" id="in-full"> Rebuild everything</label>

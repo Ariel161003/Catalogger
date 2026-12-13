@@ -118,7 +118,9 @@ From `linux-infra` (`stacks/logging-stack/…`):
 **What is actually in the BE logs (8 days, 6.79 M docs):** Kubernetes container logs from 2 nodes (`worker-node` 5.2 M, `master-node` 0.2 M) + host `/var/log/syslog` and `auth.log` (1.37 M, `type: syslog`). Namespaces: `panda` (mongodb, rabbitmq, panda-segy-recorder, panda-focus-server, grpc-server = `baby_analyzer` jobs `grpc-job-*`, orphan-cleanup), `webapp` (alert-manager, alert-monitor, socket-manager, client-api, ui — JSON logs with `appId`, `edgeSystemId`), `monitoring` (telegraf — mostly Influx metric lines, prometheus, grafana), `elk`, `kube-system` (coredns, helm-dashboard), `openebs`, `gpu-operator`, `metallb-system`, `map-server`, `postgres`, `cert-manager`. Host syslog carries `uvicorn` = **backoffice-api** on the BE host (`/api/function/*`, `/api/proxy/*` → Focus Server at `https://10.10.10.100/focus-server`).
 * webapp alert-manager reports edge system **`prisma-210-1000`** (`edgeSystemId`, also in its pod name) — the edge machines in this capture are named `prisma-210-1064` / `analyzer-210-1064`. Unclear if 1000 is a site alias or another edge system; BE `grpc-job` `prpcast_id`s (5) do not match any edge `prpcast_id` (55).
 
-**Restore + load (done 2026-11-24; repeat if the DB must be rebuilt from scratch):**
+**Loading (automatic since 2026-12-06):** point the Data tab's Load (or `ingest.py --root`) at a folder that contains the snapshot folder, with "BE (k8s)" ticked. `db/ingest/be_snapshot.py` then does the steps below by itself. It installs Elasticsearch 8.5.1 once under `es\` (download + sha512 check; settings in `[be]` in config.toml). It starts that ES on `localhost:9250` with an empty data folder and the snapshot folder as a read-only repo. It restores every `logstash-logs-*` day not loaded yet from the newest snapshot holding it, plus any day an earlier snapshot had cut short. If a partial copy can't restore a day, only that day is skipped. It exports each day with `be_export.py`, then stops ES and deletes its data. `<staging>/events/be_manifest.json` records which snapshot each day came from. A folder with no Ana/Int export goes into the system open in the app. Stand-alone: `python db/ingest/be_snapshot.py --repo "<BE folder>" --system <n>`, then `ingest.py --system <n> --build-only`.
+
+**Manual restore + load (how it was done on 2026-11-24, for reference):**
 1. Elasticsearch **8.5.1** zip (bundled JDK, `artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.5.1-windows-x86_64.zip`, 380 MB). Append to `config/elasticsearch.yml`: `network.host: 127.0.0.1`, `discovery.type: single-node`, `xpack.security.enabled: false`, `xpack.ml.enabled: false`, `path.repo: ["F:/22-11-26/BE"]`; heap `-Xms8g -Xmx8g` in `config/jvm.options.d/heap.options`. Start `bin\elasticsearch.bat`.
 2. `PUT _snapshot/be {"type":"fs","settings":{"location":"F:/22-11-26/BE","readonly":true,"compress":true}}`
 3. `GET _snapshot/be/_all?ignore_unavailable=true` (missing `snap-*.dat` otherwise make it 404).
@@ -134,9 +136,9 @@ pip install duckdb pyarrow zstandard
 python db/ingest/ingest.py --root F:/22-11-26 --workers 24        # parse + load (system number read from the edge zips)
 python db/ingest/ingest.py --system 1064 --build-only --full      # rebuild that system's DB from existing parquet staging
 python db/ingest/ingest.py --sql-only                             # re-apply views.sql + derived.sql after rule changes
-python db/ingest/be_export.py --system 1064                       # BE: re-export from a local ES restore (§7)
+python db/ingest/be_snapshot.py --repo "<BE folder>" --system 1064   # BE snapshot alone (normally part of a --root run, §7)
 ```
-The full run re-parses Ana/Int/SW-logs only; BE parquet in `<staging>/events/be_*.parquet` is kept and picked up by every build. If `F:` is not mounted during a build, `source_files`, `config_files`, `alerts`, `prp2_*` and `switch_captures` are left as they were (they're read from `F:`).
+A run with `--root` also loads BE snapshot folders it finds (`--only ...,be`). Days already exported are skipped unless `--force`. BE parquet in `<staging>/events/be_*.parquet` is picked up by every build. If `F:` is not mounted during a build, `source_files`, `config_files`, `alerts`, `prp2_*` and `switch_captures` are left as they were (they're read from `F:`).
 
 **BE mapping in `events`** (`source='be'`, layer `backend`): `host` = k8s node (or syslog hostname), `component` = container name (syslog: process name, e.g. `uvicorn`, `k3s`, `systemd`, `sshd`), `tag` = k8s namespace (syslog: `syslog` / `auth`), `file` = `namespace/pod` (syslog: path), `line_no` = byte offset in the container log, `logger`/`thread`/`level` parsed from pz, rabbit, klog, logfmt, uvicorn, coredns, telegraf, mongod-JSON and webapp-JSON formats, `extra` = JSON `{pod, stream, raw}` (`raw` = original JSON line when the message was extracted from it). Python tracebacks are joined to their record. Telegraf metric lines have `logger='influx-metric'` and no level.
 
@@ -151,6 +153,8 @@ The full run re-parses Ana/Int/SW-logs only; BE parquet in `<staging>/events/be_
 | `config_files` | 16 | system_config / autocfg / effective params as text (credentials masked) |
 | `source_files` | 882 | manifest of every file seen, incl. skipped |
 | `host_clock` | 7 | per-host clock correction (edit to re-align) |
+| `problem_minute` | ~350 K | WARNING+ lines and supervisor stop/restart lines per minute, host, component and message shape (`tpl`); `subject` = the process a supervisor line is about. Read by the Critical events timeline / RCA drill-in |
+| `marker_minute` | small | INFO lines the pz-log-investigator method treats as key events, same columns as `problem_minute` plus `retries`: AMQP availability DOWN / UP, Smart Recorder Start, laser-receiver serial errors (`subject` says which). Read by the Critical events timeline |
 | `switch_captures` | 3 | PuTTY capture start times |
 
 ### Views
@@ -198,6 +202,8 @@ The full run re-parses Ana/Int/SW-logs only; BE parquet in `<staging>/events/be_
 | telegraf | `pz\config\telegraf\{telegraf.toml,autocfg_telegraf.py}` |
 | cloud shovels | `pz\microservices\pzpy\utils\cloud_shovels.py:93-111` |
 | BE ELK | `linux-infra\stacks\logging-stack\{elasticsearch,logstash,filebeat}\…` |
+| Edge service dependency graph (used by the RCA drill-in) | `cataloggerackend\dependencies.toml`; sources: `pz\configutocfg\parameters\{components,roles,verticals}`, `pz\config\supervisor\sv_modules.py`, `pz
+ative\supervisor\process.cpp:278,354-356,593,608,804` (supervisor `depends` = poll, logs `stop X: dependency violation`) |
 | BE sites / IPs / NTP | `linux-infra\sites_manifests\configurations\panda\*.yml`, `ansible\roles\ntp-config` |
 | PandaApp client logs | `panda-app\Panda\PandaApp\appsettings.json`, `Services\DownloadService.cs` |
 | External (not in repos read): collector, externalizer, alert_level_classifier, perimeter (ml_algo_*), algo_fiber_inspector, pz_pipe, recorder, Focus Server / Panda BE |

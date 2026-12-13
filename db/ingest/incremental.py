@@ -10,7 +10,7 @@ files. Here only the new staging files are appended:
   * new rows get their stored columns (t, sev, noise) on the way in; switch lines are de-duplicated against
     the lines of the same switches already in the database (captures repeat the same messages).
   * if a switch's clock correction changes (a newer capture), only that switch's rows get a new `t`.
-  * per-minute summaries (activity_minute, bit_minute) are recomputed only for the hosts and minutes the new
+  * per-minute summaries (activity_minute, bit_minute, problem_minute, marker_minute) are recomputed only for the hosts and minutes the new
     rows touch; the small summary tables are rebuilt.
 
 Anything unusual (no events table yet, views.sql never applied, --force) falls back to the full build.
@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 TABLES = ("events", "http_access", "win_events")
-DERIVED_INCREMENTAL = ("activity_minute", "bit_minute")   # rebuilt per host + minute range
+DERIVED_INCREMENTAL = ("activity_minute", "bit_minute", "problem_minute", "marker_minute")   # rebuilt per host + minute range
 
 
 def _q(s) -> str:
@@ -121,55 +121,69 @@ def append(con, tbl: str, files: dict, default_system: str, utc: str) -> list[tu
     sysx = f"coalesce(system, {_q(default_system)})" if "system" in cols else _q(default_system)
     excl = "system, ts, tz" if "system" in cols else "ts, tz"
 
-    if files["changed"]:          # re-parsed files: their old rows go first
-        chg = "[" + ", ".join(_q(p.as_posix()) for p in files["changed"]) + "]"
+    # re-parsed files: their old rows go first
+    be_chg = [p for p in files["changed"] if p.name.startswith("be_")]
+    other_chg = [p for p in files["changed"] if not p.name.startswith("be_")]
+    if other_chg:
+        chg = "[" + ", ".join(_q(p.as_posix()) for p in other_chg) + "]"
         con.execute(f"""DELETE FROM {tbl} WHERE (source, host, file) IN (
                             SELECT DISTINCT source, host, file FROM read_parquet({chg}, union_by_name = true))""")
+    if be_chg and tbl == "events":
+        # a BE file is one day of a snapshot, re-exported when a newer snapshot has more of that day; its
+        # pods (`file`) run over many days, so only the rows of that day go: matched line by line
+        chg = "[" + ", ".join(_q(p.as_posix()) for p in be_chg) + "]"
+        con.execute(f"""DELETE FROM events WHERE source = 'be' AND (host, file, line_no, ts_logged) IN (
+                            SELECT DISTINCT host, file, line_no, ts FROM read_parquet({chg}, union_by_name = true))""")
 
+    # The new rows go straight from the parquet files into the table in ONE streaming INSERT ... SELECT.
+    # (Materialising them in temp tables first, three times, then inserting made a day of edge logs ~3.5x
+    # slower: 80 M rows meant copying and spilling ~10 GB several times before the real insert.)
+    # Only switch lines, which are few, go through a temp table, for their de-duplication.
     if tbl == "events":
-        con.execute(f"""CREATE OR REPLACE TEMP TABLE new_rows AS
-            SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_logged, tz AS ts_logged_tz, {utc} AS ts_utc FROM {src}""")
+        base = f"""SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_logged, tz AS ts_logged_tz, {utc} AS ts_utc
+                   FROM {src}"""
+
+        def stored(rel: str) -> str:
+            # stored columns, as views.sql sets them (t with the host's current clock correction)
+            return f"""SELECT n.*, n.ts_utc + to_microseconds(CAST(coalesce(h.skew_seconds, 0) * 1e6 AS BIGINT)) AS t,
+                       sev_of(n.level, n.source, n.tag) AS sev, is_noise(n.source, n.tag, n.component, n.message) AS noise
+                FROM {rel} n LEFT JOIN host_clock h ON h.system = n.system AND h.host = n.host"""
+
         # switch captures repeat the same messages: keep one of each, and none that the database already has
+        con.execute(f"CREATE OR REPLACE TEMP TABLE new_switch AS SELECT * FROM ({base}) WHERE source = 'switch'")
         key = "system, host, ts_logged, logger, pid, tag, message, repeat_count"
-        con.execute(f"""CREATE OR REPLACE TEMP TABLE new_rows AS
+        con.execute(f"""CREATE OR REPLACE TEMP TABLE new_switch AS
             WITH sw AS (SELECT * EXCLUDE (rn) FROM (
                             SELECT *, row_number() OVER (PARTITION BY {key} ORDER BY file, line_no) AS rn
-                            FROM new_rows WHERE source = 'switch') WHERE rn = 1),
+                            FROM new_switch) WHERE rn = 1),
                  old AS (SELECT {key} FROM events
-                         WHERE source = 'switch' AND host IN (SELECT DISTINCT host FROM new_rows WHERE source = 'switch'))
-            SELECT * FROM new_rows WHERE source IS DISTINCT FROM 'switch'
-            UNION ALL BY NAME
+                         WHERE source = 'switch' AND host IN (SELECT DISTINCT host FROM new_switch))
             SELECT * FROM sw WHERE NOT EXISTS (
                 SELECT 1 FROM old o WHERE o.system = sw.system AND o.host = sw.host AND o.ts_logged = sw.ts_logged
                   AND o.logger IS NOT DISTINCT FROM sw.logger AND o.pid IS NOT DISTINCT FROM sw.pid
                   AND o.tag IS NOT DISTINCT FROM sw.tag AND o.message IS NOT DISTINCT FROM sw.message
                   AND o.repeat_count IS NOT DISTINCT FROM sw.repeat_count)""")
-        # stored columns, as views.sql sets them (t with the host's current clock correction)
-        con.execute("""CREATE OR REPLACE TEMP TABLE new_rows AS
-            SELECT n.*, n.ts_utc + to_microseconds(CAST(coalesce(h.skew_seconds, 0) * 1e6 AS BIGINT)) AS t,
-                   sev_of(n.level, n.source, n.tag) AS sev, is_noise(n.source, n.tag, n.component, n.message) AS noise
-            FROM new_rows n LEFT JOIN host_clock h ON h.system = n.system AND h.host = n.host""")
+        selects = [stored(f"(SELECT * FROM ({base}) WHERE source IS DISTINCT FROM 'switch')"), stored("new_switch")]
     elif tbl == "http_access":
-        con.execute(f"""CREATE OR REPLACE TEMP TABLE new_rows AS
-            SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_utc FROM {src}""")
+        selects = [f"SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_utc FROM {src}"]
     else:
-        con.execute(f"""CREATE OR REPLACE TEMP TABLE new_rows AS
-            SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_logged, {utc} AS ts_utc FROM {src}""")
+        selects = [f"SELECT {sysx} AS system, * EXCLUDE ({excl}), ts AS ts_logged, {utc} AS ts_utc FROM {src}"]
 
-    if not _exists(con, tbl):
-        con.execute(f"CREATE TABLE {tbl} AS SELECT * FROM new_rows ORDER BY ts_utc")
-    else:
+    aff, n = [], 0
+    for sel in selects:
+        if tbl == "events":     # the hosts and time ranges the summaries must recompute (re-reads the parquet: seconds)
+            aff += con.execute(f"""SELECT system, host, min(t), max(t), count(*) FROM ({sel})
+                                   WHERE t IS NOT NULL GROUP BY ALL""").fetchall()
+        if not _exists(con, tbl):
+            con.execute(f"CREATE TABLE {tbl} AS {sel} ORDER BY ts_utc")
+            n += con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
+            continue
         have = _cols(con, tbl)
-        for c, typ in _cols(con, "new_rows").items():      # a newer parser may add columns
-            if c not in have:
+        for c, typ in {r[0]: r[1] for r in con.execute(f"DESCRIBE {sel}").fetchall()}.items():
+            if c not in have:                               # a newer parser may add columns
                 con.execute(f'ALTER TABLE {tbl} ADD COLUMN "{c}" {typ}')
-        con.execute(f"INSERT INTO {tbl} BY NAME SELECT * FROM new_rows ORDER BY ts_utc")
-    aff = []
-    if tbl == "events":
-        aff = con.execute("""SELECT system, host, min(t), max(t), count(*) FROM new_rows
-                             WHERE t IS NOT NULL GROUP BY ALL""").fetchall()
-    n = con.execute("SELECT count(*) FROM new_rows").fetchone()[0]
-    con.execute("DROP TABLE new_rows")
+        n += con.execute(f"INSERT INTO {tbl} BY NAME {sel} ORDER BY ts_utc").fetchone()[0]
+    con.execute("DROP TABLE IF EXISTS new_switch")
     now = dt.datetime.now()
     con.executemany("INSERT OR REPLACE INTO loaded_files VALUES (?, ?, ?, ?, ?)",
                     [(tbl, p.name, *_sig(p), now) for p in paths])

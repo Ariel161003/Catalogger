@@ -46,6 +46,17 @@ memory_share = 0.5
 # Pre-filled in the Data tab, and the default for db/ingest/ingest.py --root
 default_root = '\\10.50.0.38\d\Sites\Panda\operations\2026-11\2026-11-22'
 
+[be]
+# BE logs come as the BE's Elasticsearch snapshot folder. Loading one starts a private Elasticsearch on this PC
+# (localhost only), restores the snapshot into it, exports the logs and stops it again.
+# Installed here the first time it is needed (downloaded from download_url, about 380 MB; needs internet once).
+es_home = 'es/elasticsearch-8.5.1'
+# localhost port it listens on while a BE snapshot loads (not 9200, so it never meets another Elasticsearch)
+port = 9250
+# Java heap in GB; 0 = a quarter of this PC's RAM, at most 8
+heap_gb = 0
+# download_url = 'https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.5.1-windows-x86_64.zip'
+
 [maintenance]
 # Shared test set for maintenance/load_qa: real log files the loader must be able to read.
 # Drop logs in any layout (edge zips, switch captures, loose log files). Empty = not checked.

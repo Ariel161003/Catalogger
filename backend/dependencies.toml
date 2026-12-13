@@ -1,0 +1,146 @@
+# How the edge services depend on each other: used by the Critical events timeline to show, for a chosen
+# event, what happened upstream of it (and which upstream problem came first: the likely root cause).
+#
+# Taken from the pz repo (config/autocfg/parameters/{components,roles,verticals}, config/supervisor/
+# sv_modules.py, native/supervisor/process.cpp, microservices/udp_forwarder), for the "dove" vertical with
+# the UDP data diode (Int role interrogator, Ana role analyzer_panda). Backend (BE) services are not
+# modelled: their code is not in the repos read.
+#
+# [machine.<id>]  one kind of machine, recognised by its host name (regex, case-insensitive). layer =
+#                 "network" means every switch of the system instead (no host pattern).
+#                 `shared`: services of that machine every service there depends on (the local RabbitMQ
+#                 broker carries all traffic and keep-alives; the supervisor's own errors are broker errors).
+# [[service]]     id = "<machine>.<name>"; `match` = regex searched in the component name, and in the
+#                 process name of the supervisor's stop / restart lines (smart_recorder logs as prp_recorder).
+#                 `needs` = direct upstream services, each with `via` = how (shown in the UI).
+#
+# The server re-reads this file by itself when it changes; refresh the page.
+
+[machine.int]
+name = "Int"
+hosts = '^prisma-|interrogator'
+shared = ["int.rabbitmq", "int.supervisor"]
+
+[machine.ana]
+name = "Ana"
+hosts = '^analy[sz]er-'
+shared = ["ana.rabbitmq", "ana.supervisor"]
+
+[machine.network]
+name = "Switches"
+layer = "network"
+
+# ---------------------------------------------------------------- Int (interrogator)
+[[service]]
+id = "int.rabbitmq"
+match = 'rabbit_?mq'
+
+[[service]]
+id = "int.supervisor"
+match = '^supervisor$'
+
+[[service]]
+id = "int.peripherals"
+match = 'peripheral'           # optical box / laser control (serial); no upstream but the hardware itself
+
+[[service]]
+id = "int.preprocessor"
+match = 'preprocessor'
+needs = [{ on = "int.peripherals", via = "supervisor depends (stopped while peripherals is down)" }]
+
+[[service]]
+id = "int.decimator_f16"
+match = 'decimator|^f16$'
+needs = [{ on = "int.preprocessor", via = "Prpcast.* raw chunks" }]
+
+[[service]]
+id = "int.phase_unwrapper"
+match = 'phase_?unwrap'
+needs = [{ on = "int.preprocessor", via = "Prpcast.* raw chunks" }]
+
+[[service]]
+id = "int.fiber_inspector"
+match = 'fiber_?inspector'
+needs = [{ on = "int.phase_unwrapper", via = "Prpcast.*.unwrap" },
+         { on = "int.preprocessor", via = "Prpcast.* (when there is no phase_unwrapper)" }]
+
+[[service]]
+id = "int.otdr_recorders"
+match = 'otdr[xy]_?recorder'
+needs = [{ on = "int.preprocessor", via = "Prpcast.*.OTDRX / .OTDRY" }]
+
+[[service]]
+id = "int.prp_recorder"
+match = 'prp_recorder|smart_recorder'
+needs = [{ on = "int.decimator_f16", via = "Prpcast.*.decimator_f16" }]
+
+[[service]]
+id = "int.udp_forwarder_sender"
+match = 'udp_?forward(er)?_?send'
+needs = [{ on = "int.decimator_f16", via = "Prpcast.*.decimator_f16 (+ metric)" }]
+
+[[service]]
+id = "int.forwarder_analyser"
+match = 'forward(er)?_?analy[sz]'
+needs = [{ on = "int.decimator_f16", via = "Prpcast.*.decimator_f16" }]
+
+# ---------------------------------------------------------------- network
+[[service]]
+id = "network.switches"
+match = '.'                    # every switch log (Junos)
+
+# ---------------------------------------------------------------- Ana (analyzer)
+[[service]]
+id = "ana.rabbitmq"
+match = 'rabbit_?mq'
+
+[[service]]
+id = "ana.supervisor"
+match = '^supervisor$'
+
+[[service]]
+id = "ana.mongod"
+match = 'mongo'
+
+[[service]]
+id = "ana.udp_forwarder_receiver"
+match = 'udp_?forward(er)?_?receiv'      # also _combiner / _rabbit_publisher
+needs = [{ on = "int.udp_forwarder_sender", via = "UDP data diode 20.0.0.1 → 20.0.0.2:8200" },
+         { on = "network.switches", via = "the link carrying the diode" }]
+
+[[service]]
+id = "ana.forwarder_analyser"
+match = 'forward(er)?_?analy[sz]'        # Ana broker → PANDA cloud broker; only the local broker upstream
+
+[[service]]
+id = "ana.ml_algo_heatmaps"
+match = 'ml_algo_heatmaps'
+needs = [{ on = "ana.udp_forwarder_receiver", via = "Prpcast.*.decimator_f16 (republished)" },
+         { on = "int.forwarder_analyser", via = "Prpcast.*.decimator_f16 over AMQP (when used)" }]
+
+[[service]]
+id = "ana.ml_algo_alerts"
+match = 'ml_algo_alerts'
+needs = [{ on = "ana.ml_algo_heatmaps", via = "heatMaps" }]
+
+[[service]]
+id = "ana.heatmap_recorder"
+match = 'heat_?maps?_?recorder'
+needs = [{ on = "ana.ml_algo_heatmaps", via = "heatMaps" }]
+
+[[service]]
+id = "ana.collector"
+match = 'collector'
+needs = [{ on = "ana.ml_algo_alerts", via = "Algorithm.AlertReport.*" },
+         { on = "int.fiber_inspector", via = "Algorithm.FiberCutAlert (AMQP straight to the Ana broker)" },
+         { on = "ana.mongod", via = "writes Alerts.pulse-alert" }]
+
+[[service]]
+id = "ana.alert_level_classifier"
+match = 'alert_level_classifier'
+needs = [{ on = "ana.collector", via = "polls pulse-alert" }, { on = "ana.mongod", via = "Mongo" }]
+
+[[service]]
+id = "ana.externalizer"
+match = 'externali[sz]er'
+needs = [{ on = "ana.collector", via = "reads pulse-alert" }, { on = "ana.mongod", via = "Mongo" }]

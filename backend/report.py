@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import boots
-from catalog import NOT_BIT, NOT_BIT_EV, BadParam, Where
+import important
+from catalog import NOT_BIT, NOT_BIT_EV, NOT_BIT_PM, BadParam, Where
 
 RULES_PATH = Path(__file__).with_name("report_rules.toml")
 LEVELS = ["critical", "warning", "info", "harmless"]
@@ -158,21 +159,23 @@ def clear_cache():
 
 
 def build(db, system: str, start: dt.datetime, end: dt.datetime, ignore_bit: bool = False,
-          layers: tuple = tuple(LAYERS), extra_sql: str | None = None, drop: frozenset = frozenset()) -> dict:
-    """"Important logs only": `extra_sql` filters the summary table, `drop` = (host, component) pairs left
-    out of the grouped messages (filtering those in Python is much faster than in the raw-line SQL)."""
-    """The report, cached until the system's database or the rules file changes."""
+          layers: tuple = tuple(LAYERS), extra_sql: str | None = None, drop: frozenset = frozenset(),
+          ev_sql: str | None = None) -> dict:
+    """The report, cached until the system's database or the rules file changes.
+    "Important logs only": `extra_sql` filters the summary table, `drop` = (host, component) pairs left out of
+    the grouped messages (filtering those in Python is much faster than in the raw-line SQL), `ev_sql` = a cheap
+    condition for the raw lines (the hidden switch tags)."""
     rules = RULES.get()
     try:
         db_stamp = os.stat(db.path).st_mtime
     except OSError:
         db_stamp = None
-    key = (str(db.path), db_stamp, RULES._mtime, system, start, end, ignore_bit, layers, extra_sql)
+    key = (str(db.path), db_stamp, RULES._mtime, system, start, end, ignore_bit, layers, extra_sql, ev_sql)
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
     if hit:
         return {**hit, "cached": True}
-    r = _build(db, system, start, end, rules, ignore_bit, layers, extra_sql, drop)
+    r = _build(db, system, start, end, rules, ignore_bit, layers, extra_sql, drop, ev_sql)
     with _CACHE_LOCK:
         _CACHE[key] = r
         while len(_CACHE) > _CACHE_SIZE:
@@ -181,7 +184,8 @@ def build(db, system: str, start: dt.datetime, end: dt.datetime, ignore_bit: boo
 
 
 def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Rule], ignore_bit: bool = False,
-           layers: tuple = tuple(LAYERS), extra_sql: str | None = None, drop: frozenset = frozenset()) -> dict:
+           layers: tuple = tuple(LAYERS), extra_sql: str | None = None, drop: frozenset = frozenset(),
+           ev_sql: str | None = None) -> dict:
     t0 = time.perf_counter()
     layers = tuple(l for l in LAYERS if l in layers)  # the layers this system has (system.toml); fixed names
     lay_sql = f"layer IN ({', '.join(repr(l) for l in layers)})"     # raw lines (ev)
@@ -194,6 +198,8 @@ def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Ru
     # ---- every WARNING+ message shape in the range (noise and supervisor echoes excluded)
     w = Where(db.skew_pad, system).time(start, end).add("NOT is_echo").add("NOT noise").min_sev("WARNING")
     w.add(lay_sql)
+    if ev_sql:
+        w.add(ev_sql)
     if ignore_bit:
         w.add(NOT_BIT_EV)
     groups = _rows(db, f"""
@@ -220,6 +226,8 @@ def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Ru
             wa = Where(db.skew_pad, system).time(start, end).add("NOT is_echo").add("NOT noise")
             wa.add("sev = 'INFO'")       # WARNING+ is in `groups` already; DEBUG is millions of heartbeats
             wa.add(lay_sql)
+            if ev_sql:
+                wa.add(ev_sql)
             if ignore_bit:
                 wa.add(NOT_BIT_EV)
             wa.add("(" + " OR ".join(ors) + ")", *oargs)
@@ -283,6 +291,9 @@ def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Ru
     # ---- error bursts
     findings += _burst_findings(db, system, start, end, minutes, keep)
 
+    # ---- per layer: errors and critical lines per service, and the messages behind them
+    sections = _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit)
+
     findings.sort(key=lambda f: (LEVEL_RANK[f["level"]], -f.get("n", 0)))
     for i, f in enumerate(findings):
         f["key"] = f"f{i}"
@@ -314,9 +325,148 @@ def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Ru
         "unexplained_warnings": unexplained_warn,
         "unexplained_warnings_total": sum(g["n"] for g in unmatched if g["sev"] == "WARNING"),
         "harmless": sorted(harmless, key=lambda h: -h["n"]),
+        "bit": _bit_summary(db, system, start, end) if "edge" in layers else None,   # shown with "Ignore BIT checks" too
+        "sections": sections,
         "rules_file": RULES_PATH.name, "rules": len(rules),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
+
+
+MAX_MESSAGES = 40   # message shapes listed per layer
+
+
+def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit) -> dict:
+    """Per layer: CRITICAL / ERROR lines per service, and the message shapes behind them (top MAX_MESSAGES,
+    critical first). The edge is limited to the important services by `extra_sql` (server.api_report).
+    The interrogator card's LR communication errors are logged below ERROR level but count as errors,
+    as on the Critical events map and timeline."""
+    keep = f"({extra_sql})" if extra_sql else "TRUE"
+    lay_sql = f"layer IN ({', '.join(repr(l) for l in layers)})"
+    rows = _rows(db, f"""
+        SELECT layer, host, component, sev, tpl, n, t0, t1, example
+        FROM problem_minute WHERE system = ? AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP)) AND minute <= ?
+          AND kind = 'problem' AND sev IN ('ERROR', 'CRITICAL') AND NOT noise AND {lay_sql} AND {keep}
+          {f"AND {NOT_BIT_PM}" if ignore_bit else ""}""", [system, start, end]) if db.has_table("problem_minute") else []
+    msgs = _merge_reports(rows)
+    services = []
+    if "edge" in layers and db.has_table("marker_minute"):
+        card = _rows(db, f"""
+            SELECT 'edge' AS layer, host, component, 'ERROR' AS sev, sum(n) AS n, min(t0) AS first, max(t1) AS last,
+                   any_value(example) AS example
+            FROM marker_minute WHERE system = ? AND subject = 'lr_comm'
+              AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP)) AND minute <= ?
+            GROUP BY ALL""", [system, start, end])
+        msgs += [dict(c, card=True) for c in card if important.is_important(c["host"], c["component"])]   # no tag column here
+    by: dict = {}
+    for m in msgs:
+        x = by.get((m["layer"], m["host"], m["component"]))
+        if x is None:
+            x = by[(m["layer"], m["host"], m["component"])] = {"layer": m["layer"], "host": m["host"], "component": m["component"],
+                                                               "critical": 0, "errors": 0, "first": m["first"], "last": m["last"]}
+            services.append(x)
+        x["critical" if m["sev"] == "CRITICAL" else "errors"] += m["n"]
+        if m.get("card"):
+            x["card_errors"] = m["n"]
+        x["first"], x["last"] = min(x["first"], m["first"]), max(x["last"], m["last"])
+    out = {}
+    for lay in layers:
+        ss = sorted((s for s in services if s["layer"] == lay), key=lambda s: (-s["critical"], -s["errors"]))
+        ms = sorted((m for m in msgs if m["layer"] == lay), key=lambda m: (m["sev"] != "CRITICAL", -m["n"]))
+        out[lay] = {
+            "critical": sum(s["critical"] for s in ss), "errors": sum(s["errors"] for s in ss),
+            "services": [dict(s, first=_fmt(s["first"]), last=_fmt(s["last"])) for s in ss],
+            "messages": [{"host": m["host"], "component": m["component"], "sev": m["sev"], "n": m["n"], "parts": m.get("parts", 1),
+                          "first": _fmt(m["first"]), "last": _fmt(m["last"]), "example": (m["example"] or "")[:600]}
+                         for m in ms[:MAX_MESSAGES]],
+            "message_kinds": len(ms),
+        }
+    return out
+
+
+_TELLING = re.compile(r"exception|error|fail|can'?t|cannot|timed? ?out|refused|lost|missed|crash|denied", re.I)
+
+
+def _merge_reports(rows: list[dict]) -> list[dict]:
+    """problem_minute rows -> message shapes over the range, one multi-line report counted once. A RabbitMQ /
+    Erlang crash report or a C++ exception dump is stored one event per line, each its own shape: the lines
+    of one component with the same severity that start in the same second are one report, shown by its most
+    telling line (the rule of the Critical events timeline, rca._merge_bursts)."""
+    first = lambda x: (x["example"] or "").split("\n", 1)[0]   # noqa: E731
+    def score(x):            # a real sentence beats an indented Erlang term / a bare line
+        t = first(x)
+        return (not t[:1].isspace() and len(t.strip()) > 15, bool(_TELLING.search(t)), any(c.isalpha() for c in t[:20]), x["n"], -len(t))
+    bursts: dict = {}
+    for x in rows:
+        bursts.setdefault((x["layer"], x["host"], x["component"], x["sev"], x["t0"].replace(microsecond=0)), []).append(x)
+    shapes: dict = {}
+    for g in bursts.values():
+        best = max(g, key=score)
+        k = (best["layer"], best["host"], best["component"], best["sev"], best["tpl"])
+        m = shapes.get(k)
+        if m is None:
+            m = shapes[k] = {"layer": best["layer"], "host": best["host"], "component": best["component"], "sev": best["sev"],
+                             "n": 0, "first": best["t0"], "last": best["t1"], "example": best["example"], "parts": 1}
+        m["n"] += max(x["n"] for x in g)
+        m["first"], m["last"] = min(m["first"], min(x["t0"] for x in g)), max(m["last"], max(x["t1"] for x in g))
+        m["parts"] = max(m["parts"], len(g))
+    return list(shapes.values())
+
+
+BIT_MACHINES = {"interrogator": "Int", "analyzer": "Ana"}
+BIT_GAP_MIN = 3     # a red stretch goes on over up to this many minutes without a BIT result (not over a green one)
+
+
+def _bit_summary(db, system, start, end) -> dict | None:
+    """BIT verdicts (bit_minute: bit_status's "Component interrogator ok / errors: {..}", one about every 10 s)
+    per machine and for the whole edge: how many had errors, the time BIT was red (minutes with any error
+    verdict), and the longest red stretch. Same rule as the timeline's BIT strip: red = any error verdict."""
+    if not db.has_table("bit_minute"):
+        return None
+    rows = _rows(db, f"""
+        SELECT "of", host, minute, ok, bad, codes FROM bit_minute
+        WHERE system = ? AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP)) AND minute <= ?
+          AND "of" IN ({', '.join(repr(k) for k in BIT_MACHINES)})
+        ORDER BY minute""", [system, start, end])
+    if not rows:
+        return None
+
+    def summary(rs, label, hosts):
+        per_min: dict = {}
+        codes: dict[str, int] = {}
+        for r in rs:
+            m = per_min.setdefault(r["minute"], [0, 0])
+            m[0] += r["ok"]; m[1] += r["bad"]
+            for c in {x.strip() for cs in (r["codes"] or []) for x in str(cs).split(",") if x.strip()}:
+                codes[c] = codes.get(c, 0) + 1            # minutes in which this code was reported
+        stretches, cur = [], None
+        for minute in sorted(per_min):
+            ok, bad = per_min[minute]
+            if bad:
+                if cur and (minute - cur[1]).total_seconds() / 60 <= BIT_GAP_MIN:
+                    cur[1] = minute
+                else:
+                    cur = [minute, minute]
+                    stretches.append(cur)
+            elif ok:
+                cur = None                                 # a green minute ends the stretch
+        red = sum(1 for v in per_min.values() if v[1])
+        longest = max(stretches, key=lambda s: s[1] - s[0], default=None)
+        lmin = (longest[1] - longest[0]).total_seconds() / 60 + 1 if longest else 0
+        return {
+            "who": label, "hosts": sorted(hosts),
+            "checks": sum(v[0] + v[1] for v in per_min.values()), "bad": sum(v[1] for v in per_min.values()),
+            "minutes": len(per_min), "red_minutes": red, "red": _dur(red) if red else "0",
+            "red_pct": round(100 * red / len(per_min), 1) if per_min else 0, "stretches": len(stretches),
+            "longest": {"from": _fmt(longest[0]), "to": _fmt(longest[1] + dt.timedelta(minutes=1)), "minutes": round(lmin),
+                        "duration": _dur(lmin)} if longest else None,
+            "first_red": _fmt(stretches[0][0]) if stretches else None, "last_red": _fmt(stretches[-1][1]) if stretches else None,
+            "codes": [{"code": c, "minutes": n} for c, n in sorted(codes.items(), key=lambda kv: -kv[1])],
+        }
+
+    machines = [summary([r for r in rows if r["of"] == of], label, {r["host"] for r in rows if r["of"] == of})
+                for of, label in BIT_MACHINES.items() if any(r["of"] == of for r in rows)]
+    edge = summary(rows, "Edge", {r["host"] for r in rows}) if len(machines) > 1 else None
+    return {"machines": machines, "edge": edge, "gap_minutes": BIT_GAP_MIN}
 
 
 def _variant(g):

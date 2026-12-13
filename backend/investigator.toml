@@ -1,0 +1,159 @@
+# How the Critical events timeline and its root-cause drill-in classify events. Taken from the
+# pz-log-investigator agent (pz-edge-ai/.claude/agents/pz-log-investigator.md, "Phase 3: Categorize every
+# notable line" and "Key principles"). Read by backend/rca.py; edits apply on the next request.
+#
+# Each [[category]] with a `component` and / or `text` regex (case-insensitive) is tried in order; the first
+# whose regexes all match a line wins. Lines that match none are "error". Categories with neither are set
+# by rca.py (listed at the end).
+# `role` says what the category means for a root-cause analysis:
+#   hard_break   anchors the timeline (boot, crash, crash loop): a strong root-cause candidate, unless a
+#                cause explains it (investigator: a crash is the trigger, the reason it crashed is the cause)
+#   cause        a likely underlying cause (network share, hardware): the strongest candidate
+#   stress       software-layer stress (AMQP / RabbitMQ): a cause only if nothing harder explains it
+#   symptom      shows up *because of* something else (BIT, Telegraf after boot): never picked as root cause
+#   operational  a real operational alert (fiber state): reported, not a software cause
+#   config_debt  pre-existing configuration problems: ignored for the RCA unless nothing else is there
+#   recovery     end-of-incident markers
+#   noise        ignored unless its density changes
+
+[[category]]
+id = "noise"
+label = "Noise"
+role = "noise"
+text = 'Waiting for PrpMessage: Timeout received|Closing all channels|facilityState running'
+
+[[category]]
+id = "network_share"
+label = "Network share"
+role = "cause"
+text = 'WinError (53|64|67)\b|\\\\[^\\ ]+\\storage\\rec'
+
+[[category]]
+id = "config_debt"
+label = "Config debt"
+role = "config_debt"
+text = 'segy|WinError 3\b|handle\.exe|BaseFilesystemRecordingIO'
+
+[[category]]
+id = "fiber"
+label = "Fiber state"
+role = "operational"
+text = 'active_(fiber_cut|fiber_disconnect|fiber_visibility|fiber_change|no_fiber_baseline)=t'
+
+[[category]]
+id = "hardware"
+label = "Hardware"
+role = "cause"
+text = 'LR COMMUNICATION ERROR|waiting for a command of type|TACHO|\bNTC\d*:T|\b[35]V\b|card at \S+ can.t be opened|hardware'
+
+[[category]]
+id = "hardware"
+label = "Hardware"
+role = "cause"
+component = '^peripherals$'
+
+[[category]]
+id = "telegraf"
+label = "Telegraf"
+role = "symptom"
+text = 'WinError 10061|HTTPSConnectionPool'
+
+[[category]]
+id = "telegraf"
+label = "Telegraf"
+role = "symptom"
+component = '^telegraf$'
+
+[[category]]
+id = "bit"
+label = "BIT"
+role = "symptom"
+component = '^bit_|_bit$'
+
+[[category]]
+id = "bit"
+label = "BIT"
+role = "symptom"
+text = '^Component \S+ errors'
+
+[[category]]
+id = "amqp"
+label = "AMQP / RabbitMQ"
+role = "stress"
+text = 'amqp|AMQP availability|client unexpectedly closed TCP connection|rabbit'
+
+[[category]]
+id = "amqp"
+label = "AMQP / RabbitMQ"
+role = "stress"
+component = '^rabbitmq$'
+
+# --- set by rca.py, not by text (no component / text): process lifecycle, markers, silences.
+# Their label and role are read from here like the others; rca.py checks they are all defined.
+
+[[category]]
+id = "crash"           # a process stopped with a non-zero exit and nobody asked it to stop
+label = "Crash"
+role = "hard_break"
+
+[[category]]
+id = "crash_loop"      # 3+ such stops of one process within an hour
+label = "Crash loop"
+role = "hard_break"
+
+[[category]]
+id = "cold_start"      # 5+ processes started on one machine within a minute: reboot or supervisor restart
+label = "Cold start"
+role = "hard_break"
+
+[[category]]
+id = "reboot"          # a switch reboot
+label = "Switch reboot"
+role = "hard_break"
+
+[[category]]
+id = "restart"         # a requested stop / restart
+label = "Restart"
+role = "stress"
+
+[[category]]
+id = "recorder"        # "Smart Recorder Start": recording (again)
+label = "Recorder start"
+role = "recovery"
+
+[[category]]
+id = "recorder_loop"   # 2+ "Smart Recorder Start" within 10 min: recorder restart loop
+label = "Recorder restart loop"
+role = "hard_break"
+
+[[category]]
+id = "amqp_down"       # "AMQP availability DOWN" (the first DOWN of the day is flagged)
+label = "AMQP / RabbitMQ"
+role = "stress"
+
+[[category]]
+id = "amqp_up"         # "AMQP availability UP" with no DOWN in the same run
+label = "Recovery"
+role = "recovery"
+
+[[category]]
+id = "silent"          # a steady logger that went quiet (a stop / lost input)
+label = "Silence"
+role = "symptom"
+
+[[category]]
+id = "error"           # matched nothing above
+label = "Error"
+role = "error"
+
+[roles]
+# evidence weight when ranking root-cause candidates (higher wins; then the earliest)
+hard_break = 4
+cause = 5
+error = 3
+stress = 2
+operational = 1
+symptom = 0
+config_debt = -1
+recovery = -2
+noise = -3

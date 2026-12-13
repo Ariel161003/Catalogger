@@ -5,9 +5,11 @@
 -- Events per minute per host/component/severity.
 -- The *_src views define a summary; the table is filled from them. A load that adds new files recomputes
 -- only the hosts and minutes it touched (db/ingest/incremental.py), so keep host and minute in these views.
+-- `tag`: the switch syslog tag (SSHD_LOGIN_FAILED, SNMP_TRAP_LINK_DOWN, ...), NULL off the switches, so the
+-- "Important logs only" filter can leave out switch messages by tag (backend/important_services.toml).
 CREATE OR REPLACE VIEW activity_minute_src AS
 SELECT system, date_trunc('minute', t) AS minute, layer, source, host, component,
-       sev, noise, count(*) AS n
+       sev, noise, CASE WHEN layer = 'network' THEN tag END AS tag, count(*) AS n
 FROM ev
 WHERE t IS NOT NULL AND NOT is_echo
   -- not log activity: values read from the switches' show commands (a boot time can be months old)
@@ -29,6 +31,58 @@ FROM ev
 WHERE component = 'bit_status' AND NOT is_echo AND t IS NOT NULL AND message LIKE 'Component %'
 GROUP BY ALL;
 CREATE OR REPLACE TABLE bit_minute AS SELECT * FROM bit_minute_src ORDER BY minute;
+
+-- Problems per minute, grouped by message shape: what the Critical events tab's timeline (and its
+-- root-cause drill-in) reads instead of scanning `ev`. Warnings and worse, plus the supervisor's process
+-- lifecycle lines (stop / stopped / restarting / starting / cooldown / keep-alive failure), which are INFO
+-- or WARNING but are the key events for root-cause analysis. `subject` = the supervised process a
+-- lifecycle line is about (from the name in the message, or `--log-name <name>_<ver>` / `<name>.exe` in
+-- the command line), so the line can be put on that service rather than on the supervisor.
+CREATE OR REPLACE VIEW problem_minute_src AS
+SELECT system, date_trunc('minute', t) AS minute, layer, host, component, sev, noise,
+       CASE WHEN layer = 'network' THEN tag END AS tag,    -- as in activity_minute
+       CASE WHEN component = 'supervisor' AND regexp_matches(message,
+                 '^(process ''[^'']+'' stopped|stop \S+:|restarting |starting |\S+ held in cooldown|keep alive failure )')
+            THEN 'lifecycle' ELSE 'problem' END AS kind,
+       CASE WHEN component = 'supervisor' THEN nullif(coalesce(
+                 nullif(regexp_extract(message, '^process ''([^'']+)''', 1), ''),
+                 nullif(regexp_extract(message, '^stop (\S+):', 1), ''),
+                 nullif(regexp_extract(message, '^(\S+) held in cooldown', 1), ''),
+                 nullif(regexp_extract(message, '^keep alive failure (\S+)', 1), ''),
+                 nullif(regexp_extract(message, '^(?:re)?starting .*--log-name (\S+?)_\d+\.\d+', 1), ''),
+                 nullif(regexp_extract(message, '^(?:re)?starting \S*?(\w+)\.exe', 1), ''), ''), '') END AS subject,
+       msg_template(message) AS tpl,
+       sum(coalesce(repeat_count, 1)) AS n, min(t) AS t0, max(t) AS t1,
+       any_value(left(message, 300)) AS example
+FROM ev
+WHERE t IS NOT NULL AND NOT is_echo
+  AND coalesce(tag NOT IN ('SWITCH_BOOTED', 'SWITCH_CLOCK'), TRUE)
+  AND (sev IN ('WARNING', 'ERROR', 'CRITICAL')
+       OR (component = 'supervisor' AND regexp_matches(message,
+           '^(process ''[^'']+'' stopped|stop \S+:|restarting |starting |\S+ held in cooldown|keep alive failure )')))
+GROUP BY ALL;
+CREATE OR REPLACE TABLE problem_minute AS SELECT * FROM problem_minute_src ORDER BY minute;
+
+-- INFO lines that the pz-log-investigator method treats as key events (pz-edge-ai/.claude/agents/
+-- pz-log-investigator.md, Phase 2 / 3), per minute; `subject` says which one (backend/rca.py turns them into
+-- timeline lines with their own severity):
+--   amqp_down / amqp_up   supervisor "AMQP availability DOWN" / "UP [retries:N]" (broker reachability)
+--   recorder_start        "Smart Recorder Start": the recorder (re)entered recording; several within minutes = crash loop
+--   lr_comm               peripherals "Got a non fatal error: LR COMMUNICATION ERROR": laser-receiver serial transient
+CREATE OR REPLACE VIEW marker_minute_src AS
+SELECT system, date_trunc('minute', t) AS minute, layer, host, component,
+       CASE WHEN message LIKE 'AMQP availability DOWN%' THEN 'amqp_down'
+            WHEN message LIKE 'AMQP availability UP%' THEN 'amqp_up'
+            WHEN message LIKE '%Smart Recorder Start%' THEN 'recorder_start'
+            WHEN message LIKE 'Got a non fatal error: LR COMMUNICATION ERROR%' THEN 'lr_comm' END AS subject,
+       msg_template(split_part(message, chr(10), 1)) AS tpl,
+       sum(coalesce(repeat_count, 1)) AS n, min(t) AS t0, max(t) AS t1,
+       max(TRY_CAST(regexp_extract(message, 'retries:(\d+)', 1) AS INT)) AS retries,
+       any_value(left(split_part(message, chr(10), 1), 300)) AS example
+FROM ev
+WHERE t IS NOT NULL AND NOT is_echo AND layer = 'edge' AND subject IS NOT NULL   -- the alias above: one pattern list
+GROUP BY ALL;
+CREATE OR REPLACE TABLE marker_minute AS SELECT * FROM marker_minute_src ORDER BY minute;
 
 -- Switch boots: every sign of a Juniper switch starting up or being told to restart. The server groups
 -- signals that are close together into one reboot. `kind`: 'booted' (the time it came up) or 'requested'

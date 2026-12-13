@@ -350,7 +350,7 @@ function drawTimeline() {
 
 // ============================================================ CRITICAL EVENTS
 // Map of the system in signal order Edge -> Network -> Backend, showing which hosts / components had
-// errors (or went silent) between the header's From and To; the list below shows the events.
+// errors (or went silent) between the header's From and To; the Edge timeline below shows the events.
 const CR = { sel: null, res: null, seq: 0 };
 const MAP_ORDER = ["edge", "network", "backend"];
 const MAP_LABEL = { edge: "Edge", network: "Network", backend: "Backend" };
@@ -359,7 +359,8 @@ const MAP_SUB = { edge: "Ana / Int machines", network: "Juniper switches", backe
 async function renderCritical() {
   const map = $("#cr-map");
   busy(map, "Looking for critical events…");
-  $("#cr-list").innerHTML = "";
+  CT.res = null;
+  renderCriticalTimeline();     // in parallel with the map
   const seq = ++CR.seq;
   let r;
   try {
@@ -369,6 +370,164 @@ async function renderCritical() {
   if (seq !== CR.seq) return;
   CR.res = r;
   drawCritical();
+}
+
+// ---------------------------------------------------------- critical events timeline + RCA drill-in
+// The errors (and restarts / reboots) of the From – To range in time order, repeats collapsed. Clicking a
+// line shows what happened upstream of that service 15 min before to 5 min after it (backend/rca.py,
+// dependency graph in backend/dependencies.toml) and the earliest new upstream problem: a first RCA.
+const CT = { res: null, seq: 0, open: null, dseq: 0 };
+const CT_ICON = (x) => x.cat === "cold_start" ? "⏻" : x.kind === "lifecycle" ? "↻" : x.kind === "reboot" ? "⏻" : x.kind === "silent" ? "◌"
+  : x.kind === "marker" ? (x.cat === "amqp_up" || x.cat === "recorder" ? "✓" : x.cat === "hardware" ? "⚙" : "⇅")
+  : x.sev === "CRITICAL" ? "‼" : x.sev === "ERROR" ? "✖" : x.sev === "WARNING" ? "▲" : "•";
+const ctCls = (x) => "ct-" + (x.kind === "silent" ? "silent" : x.sev === "CRITICAL" ? "crit" : x.sev === "ERROR" ? "err" : x.sev === "WARNING" ? "warn" : "info");
+const hhmmss = (s) => String(s).slice(11, 19);
+// the edge machines' wall-clock time (the zone the loader read their logs in; sent by the server as `tz`)
+const _lfmt = {};
+const localHms = (s, tz) => {
+  if (!tz || !s) return "";
+  try {
+    _lfmt[tz] ??= new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+    return _lfmt[tz].format(new Date(T.parse(s)));
+  } catch { return ""; }
+};
+const ROLE_TIP = { hard_break: "hard break: anchors the timeline", cause: "likely underlying cause", stress: "software-layer stress",
+  symptom: "symptom of something else", operational: "operational alert", config_debt: "pre-existing config debt", recovery: "recovery",
+  error: "error", noise: "noise" };
+const catBadge = (x) => x.cat_label ? `<span class="sevtag ct-cat r-${esc(x.role || "error")}" title="${esc(ROLE_TIP[x.role] || "")}">${esc(x.cat_label)}</span>` : "";
+// distance of a drill-in line from the clicked service (null: same machine, not upstream)
+const hopText = (h) => h === null ? "same machine" : h === 0 ? "this service" : `${h} hop${h > 1 ? "s" : ""} up`;
+
+async function renderCriticalTimeline() {
+  const el = $("#cr-tl");
+  busy(el, "Building the timeline…");
+  const seq = ++CT.seq;
+  CT.open = null;
+  try {
+    CT.res = await get("/api/critical_timeline", { ...rangeParams(), ignore_bit: S.ignoreBit ? "1" : "0",
+      warnings: $("#cr-warn").checked ? "1" : "0", hide_noise: $("#cr-noise").checked ? "1" : "0" });
+  } catch (e) { if (seq === CT.seq) showErr(el, e); return; }
+  if (seq === CT.seq) drawCriticalTimeline();
+}
+
+// [line, its index] for the lines that match the map's selection (layer / host / component chip)
+function ctLines() {
+  const sel = CR.sel;
+  return CT.res.lines.map((x, i) => [x, i]).filter(([x]) => !sel || ((!sel.layer || x.layer === sel.layer) &&
+    (!sel.host || x.host === sel.host) && (!sel.component || x.component === sel.component)));
+}
+
+function ctRow(x, i, extra = "", cls = "") {
+  const tz = CT.res?.tz;
+  const until = x.t1 && String(x.t1).slice(0, 19) !== String(x.t0).slice(0, 19)
+    ? ` · until ${String(x.t1).slice(0, 10) === String(x.t0).slice(0, 10) ? hhmmss(x.t1) : short(x.t1)}` : "";
+  const who = x.service_label || `${x.host} ${x.component}`;
+  return `<div class="ct-row ${ctCls(x)} ${x.kind} ${x.role === "hard_break" ? "hard" : ""} ${cls}" data-i="${i}" title="${esc(x.example || x.text)}">
+    <span class="ct-t">${hhmmss(x.t0)}</span><span class="ct-tl" title="${esc(tz || "")} local time">${localHms(x.t0, tz)}</span><span class="ct-i">${CT_ICON(x)}</span>
+    <span class="ct-who" title="${esc(x.host)} / ${esc(x.component)}">${esc(who)}</span>
+    <span class="ct-msg">${catBadge(x)}${esc(x.text)}</span>
+    <span class="ct-n">${x.n > 1 ? `×${fmtShort(x.n)}` : ""}${until}${x.parts > 1 ? ` · ${x.parts}-line report` : ""}</span>${extra}</div>`;
+}
+
+function drawCriticalTimeline() {
+  const el = $("#cr-tl"), r = CT.res;
+  if (!r) return;
+  const lines = ctLines();
+  // important services (important_services.toml: the data path + Int broker / recorder) first, each part in time order
+  const part = (ls, title, sub) => {
+    if (!ls.length) return "";
+    let day = "", h = `<div class="ct-sec"><b>${title}</b> <span class="sub">${sub} · ${fmtN(ls.length)}</span></div>`;
+    ls.forEach(([x, i]) => {
+      const d = String(x.t0).slice(0, 10);
+      if (d !== day) { day = d; h += `<div class="ct-day">${esc(d)}</div>`; }
+      h += ctRow(x, i) + (CT.open === i ? `<div class="rca" id="ct-rca"></div>` : "");
+    });
+    return h;
+  };
+  const sel = CR.sel, selLabel = sel ? (sel.component ? `${sel.host} / ${sel.component}` : sel.host || MAP_LABEL[sel.layer]) : "";
+  const imp = lines.filter(([x]) => x.important), rest = lines.filter(([x]) => !x.important);
+  const html = part(imp, "★ Important services", "data path fiber → alert, Int broker and recorder, cold starts and AMQP availability") +
+    part(rest, "Other edge services", "supervisor, BIT, Telegraf, OTDR, mongod, …");
+  el.innerHTML = `<div class="row" style="margin-bottom:6px;align-items:baseline">
+      <h2 style="margin:0">Edge timeline</h2>
+      ${selLabel ? `<span class="cr-filter">${esc(selLabel)} <button class="link" id="cr-clear" title="Show all">✕</button></span>` : ""}
+      <span class="sub">Ana / Int machines · ${fmtN(lines.length)} line${lines.length === 1 ? "" : "s"}${r.total > r.lines.length ? ` (the ${fmtN(r.lines.length)} most important of ${fmtN(r.total)}: zoom in for all)` : ""} ·
+        times UTC, then ${esc(r.tz || "local")} local · repeats less than ${r.gap_minutes} min apart are one line · ↻ process stop / restart · ⏻ cold start · ⇅ AMQP availability · categories and hard breaks (<b>bold</b>) as in the pz-log-investigator method ·
+        <b>click a line</b> for what happened upstream of it (15 min before – 5 after) and its likely root cause</span></div>` +
+    (sel?.silent ? `<div class="sub" style="margin-bottom:8px">◌ <b>${esc(sel.component)}</b> wrote nothing in this window although it logged regularly before it. Open it on the Timeline to see when it stopped.</div>` : "") +
+    (lines.length ? `<div class="ct-list">${html}</div>`
+      : CR.sel && (CR.sel.layer || CR.res?.hosts.find((h) => h.host === CR.sel.host)?.layer) !== "edge"
+        ? `<div class="sub">The timeline covers the edge machines only: select an Ana / Int machine or component.</div>`
+        : `<div class="ok" style="color:var(--good-ink)">✓ Nothing in this range${CR.sel ? " for the selection on the map" : ""}.</div>`);
+  $("#cr-clear")?.addEventListener("click", () => { CR.sel = null; drawCritical(); });
+  if (CT.open != null && $("#ct-rca")) loadRca(r.lines[CT.open]);
+}
+
+function onCriticalTimelineClick(e) {
+  if (e.target.closest(".rca")) return onRcaClick(e);
+  const row = e.target.closest(".ct-row[data-i]");
+  if (!row || !CT.res) return;
+  const i = +row.dataset.i;
+  CT.open = CT.open === i ? null : i;
+  drawCriticalTimeline();
+}
+
+async function loadRca(x) {
+  const el = $("#ct-rca");
+  busy(el, "Looking upstream…");
+  const seq = ++CT.dseq;
+  let d;
+  try {
+    d = await get("/api/rca", { layer: x.layer, host: x.host, component: x.component, t: x.t0, kind: x.kind,
+      tpl: x.kind === "problem" ? x.tpl : "", ignore_bit: S.ignoreBit ? "1" : "0", hide_noise: $("#cr-noise").checked ? "1" : "0" });
+  } catch (e) { if (seq === CT.dseq) showErr(el, e); return; }
+  if (seq !== CT.dseq || !$("#ct-rca")) return;
+  CT.drill = d;
+  const hop = (y) => `<span class="hop ${y.hops == null ? "rel" : y.hops === 0 ? "self" : ""}">${hopText(y.hops ?? null)}</span>`;
+  const mark = (y) => (y.is_root ? `<span class="ct-mark root">← likely root cause</span>` : "") + (y.is_anchor_event ? `<span class="ct-mark ev">◀ this event</span>` : "");
+  const row = (y, j) => ctRow(y, j, `${hop(y)}${mark(y)}`, `${y.is_root ? "is-root" : ""} ${y.is_anchor_event ? "is-ev" : ""}`);
+  const fresh = d.lines.map((y, j) => [y, j]).filter(([y]) => !y.ongoing);
+  const bg = d.lines.map((y, j) => [y, j]).filter(([y]) => y.ongoing);
+  const chain = d.chain.filter((c) => c.hops > 0);
+  el.innerHTML = `<div class="rca-head"><b>Upstream of ${esc(d.anchor_label)}</b>
+      <span class="sub">${esc(hhmmss(d.from))} – ${esc(hhmmss(d.to))} UTC (15 min before the line, 5 after) · click a line for its raw logs</span></div>` +
+    rcaBox(d) +
+    (d.note ? `<div class="rca-note">${esc(d.note)}</div>` : "") +
+    (fresh.length ? `<div class="ct-list in">${fresh.map(([y, j]) => row(y, j)).join("")}</div>` : `<div class="sub">No new events on the chain in this window.</div>`) +
+    (bg.length ? `<details class="rca-bg"><summary>${bg.length} background message${bg.length > 1 ? "s" : ""}: already logged at a similar rate in the hour before, so not counted as a cause</summary>
+        <div class="ct-list in">${bg.map(([y, j]) => row(y, j)).join("")}</div></details>` : "") +
+    (chain.length ? `<div class="rca-chain sub"><b>Depends on:</b> ${chain.map((c) => `${esc(c.label)} <span class="hop">${c.hops}</span>`).join(" · ")}
+        <span title="backend/dependencies.toml">(from the pz configuration; services this system doesn't run are left out)</span></div>` : "");
+}
+
+// the investigator's Phase 4 for the clicked event: Trigger -> Root cause -> Symptoms -> Consequence -> Recovery
+function rcaBox(d) {
+  const a = d.rca;
+  if (!a || !(a.root_brief || a.trigger || a.recovery?.length)) return "";
+  const t = (b) => `<span class="rca-t">${esc(hhmmss(b.t))}<span class="rca-lt"> ${esc(localHms(b.t, d.tz))}</span></span>`;
+  const hops = (b) => b.hops === undefined || b.hops === 0 ? "" : ` · ${hopText(b.hops)}`;
+  const item = (b) => `<div class="rca-item">${t(b)} ${catBadge(b)}<b>${esc(b.label)}</b>${hops(b)}: ${esc(b.text)}</div>`;
+  const row = (k, html, cls = "") => html ? `<div class="rca-step ${cls}"><div class="rca-k">${k}</div><div>${html}</div></div>` : "";
+  return `<div class="rca-box ${a.weak ? "weak" : ""}">` +
+    row("Trigger", a.trigger ? item(a.trigger) + (a.same_as_trigger ? `<span class="sub">also the most likely root cause</span>` : "") : `<span class="sub">nothing new upstream before the event</span>`) +
+    row("Root cause", a.root_brief ? item(a.root_brief) + `<span class="sub">strongest evidence upstream (hardware / network share › crash / cold start › error › AMQP stress)${a.weak ? "; only warnings: weak evidence" : ""}. A starting point, not a verdict.</span>` : "", "root") +
+    row("Symptoms", a.symptoms.length ? a.symptoms.map(item).join("") + (a.more_symptoms ? `<span class="sub">+${a.more_symptoms} more in the list below</span>` : "") : "") +
+    row("Consequence", a.consequence.map(item).join("")) +
+    row("Recovery", a.recovery.length ? a.recovery.map(item).join("") : `<span class="sub">no recovery sign within an hour after the event</span>`) +
+    row("Other candidates", a.candidates.map(item).join("")) +
+    row("Not explained", a.unexplained.length ? `<span class="sub">further upstream than the root cause, so it can't explain them: there may be a second cause</span>` + a.unexplained.map(item).join("") : "", "warn") +
+    `</div>`;
+}
+
+function onRcaClick(e) {
+  const row = e.target.closest(".ct-row[data-i]");
+  if (!row || !CT.drill) return;
+  e.stopPropagation();
+  const y = CT.drill.lines[+row.dataset.i];
+  const pad = T.MIN, life = y.kind === "lifecycle";
+  openEvents({ layer: y.layer, host: y.host, component: life ? "supervisor" : y.kind === "reboot" ? "" : y.component,
+    text: life ? y.component : "", min_sev: y.kind === "problem" ? (y.sev === "WARNING" ? "WARNING" : "ERROR") : "" },
+    T.parse(y.t0) - pad, Math.max(T.parse(y.t1 || y.t0), T.parse(y.t0)) + pad);
 }
 
 function drawCritical() {
@@ -397,7 +556,7 @@ function drawCritical() {
         const on = sel && sel.host === n.host && sel.component === n.component;
         const cls = n.critical ? "crit" : n.errors ? "err" : "warn";
         const icon = n.critical ? "‼" : n.errors ? "✖" : "▲";
-        return `<span class="chip ${cls} ${on ? "sel" : ""}" data-host="${esc(n.host)}" data-comp="${esc(n.component)}" title="${esc(n.component)}: ${fmtN(n.critical)} critical, ${fmtN(n.errors)} errors${withWarn ? `, ${fmtN(n.warnings)} warnings` : ""} · last at ${esc(String(n.last_seen).slice(0, 16))}">${icon} <span class="cn">${esc(n.component)}</span><span class="cc">${fmtShort(total(n))}</span></span>`;
+        return `<span class="chip ${cls} ${on ? "sel" : ""}" data-host="${esc(n.host)}" data-comp="${esc(n.component)}" title="${esc(n.component)}: ${fmtN(n.critical)} critical, ${fmtN(n.errors)} errors${n.card_errors ? ` (${fmtN(n.card_errors)} of them card LR communication errors)` : ""}${withWarn ? `, ${fmtN(n.warnings)} warnings` : ""} · last at ${esc(String(n.last_seen).slice(0, 16))}">${icon} <span class="cn">${esc(n.component)}</span><span class="cc">${fmtShort(total(n))}</span></span>`;
       }).join("") + hs.map((s) => {
         const on = sel && sel.host === s.host && sel.component === s.component;
         return `<span class="chip silent ${on ? "sel" : ""}" data-host="${esc(s.host)}" data-comp="${esc(s.component)}" data-silent="1" title="${esc(s.component)} logged regularly before this window but wrote nothing during it (last line ${esc(String(s.last_seen).slice(0, 16))})">◌ <span class="cn">${esc(s.component)}</span><span class="cc">silent</span></span>`;
@@ -412,27 +571,7 @@ function drawCritical() {
       <div class="lsum">${hosts.length ? summary : ""}</div>${hostHtml || `<div class="sub">No ${MAP_LABEL[layer].toLowerCase()} logs were loaded for this system.</div>`}</div>`;
   });
   $("#cr-map").innerHTML = cols.join(arrow);
-  drawCriticalList();
-}
-
-function drawCriticalList() {
-  const r = CR.res, sel = CR.sel, el = $("#cr-list"), ev = r.events;
-  const ci = (c) => ev.columns.indexOf(c);
-  let rows = ev.rows;
-  if (sel?.layer) rows = rows.filter((x) => x[ci("layer")] === sel.layer);
-  if (sel?.host) rows = rows.filter((x) => x[ci("host")] === sel.host);
-  if (sel?.component) rows = rows.filter((x) => x[ci("component")] === sel.component);
-  const label = sel ? (sel.component ? `${sel.host} / ${sel.component}` : sel.host || MAP_LABEL[sel.layer]) : "";
-  el.innerHTML = `<div class="row" style="margin-bottom:8px">
-      <h2 style="margin:0">${r.min_sev === "WARNING" ? "Errors and warnings" : "Errors"} in this window</h2>
-      ${label ? `<span class="cr-filter">${esc(label)} <button class="link" id="cr-clear" title="Show all">✕</button></span>` : ""}
-      <span class="sub">${fmtN(rows.length)} kinds of message${ev.rows.length >= 500 ? " (top 500)" : ""}, grouped by shape (numbers and IDs masked). Click one to see the raw lines.</span></div>` +
-    (sel?.silent ? `<div class="sub" style="margin-bottom:8px">◌ <b>${esc(sel.component)}</b> wrote nothing in this window although it logged regularly before it. Open it on the Timeline to see when it stopped.</div>` : "") +
-    `<div class="tbl"></div>`;
-  renderTable($(".tbl", el), { ...ev, rows }, {
-    onRow: (row) => openEvents({ host: row.host, component: row.component, min_sev: row.sev === "WARNING" ? "WARNING" : "ERROR" }, T.parse(r.from), T.parse(r.to)),
-  });
-  $("#cr-clear")?.addEventListener("click", () => { CR.sel = null; drawCritical(); });
+  drawCriticalTimeline();
 }
 
 // a switch's last boot, for the Critical events map
@@ -460,7 +599,7 @@ function onCriticalMapClick(e) {
   else return;
   CR.sel = same(s) ? null : s;   // clicking the selected item again clears the filter
   drawCritical();
-  if (CR.sel) $("#cr-list").scrollIntoView({ behavior: "smooth", block: "start" });
+  if (CR.sel) $("#cr-tl").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 // ============================================================ REPORT
@@ -491,7 +630,7 @@ async function renderReport() {
 
 function drawReport() {
   const r = RP.res, t = r.totals, v = VERDICT[r.verdict];
-  $("#rp-sub").textContent = `${r.from.slice(0, 16)} → ${r.to.slice(0, 16)} UTC (${r.duration}): the From – To range at the top of the page. Zoom the timeline to change it.${r.important ? " ★ Important edge services only." : ""}`;
+  $("#rp-sub").textContent = `${r.from.slice(0, 16)} → ${r.to.slice(0, 16)} UTC (${r.duration}): the From – To range at the top of the page. Zoom the timeline to change it. Edge: ★ important services only.${r.important ? " Switches: failed SSH logins left out." : ""}`;
   const byLevel = (lv) => r.findings.filter((f) => f.level === lv);
   const nCrit = byLevel("critical").length, nWarn = byLevel("warning").length;
 
@@ -531,32 +670,68 @@ function drawReport() {
       <div class="rp-layers">${layers}</div>
     </div>`;
 
-  const sections = ["critical", "warning", "info"].map((lv) => {
-    const fs = byLevel(lv);
-    if (!fs.length) return "";
-    const title = `${LEVEL[lv].icon} ${LEVEL[lv].head} <span class="sub">(${fs.length})</span>`;
-    const cards = fs.map((f) => findingHtml(f, lv === "critical")).join("");
-    // "worth knowing" stays closed until the user opens it
-    return lv === "info"
-      ? `<details class="rp-sec"><summary class="rp-h ${lv}">${title}</summary>${cards}</details>`
-      : `<h3 class="rp-h ${lv}">${title}</h3>${cards}`;
-  }).join("");
+  // critical findings go into the section of their (first) layer; warnings stay together below
+  const critOf = (lay) => byLevel("critical").filter((f) => (f.layers?.[0] || "edge") === lay);
+  const layerSecs = r.layers.filter((l) => l.present).map((l) => layerSection(l.layer, r.sections?.[l.layer], critOf(l.layer))).join("");
 
-  const none = !r.findings.length ? `<div class="card"><div class="ok">✓ Nothing to report in this range.</div></div>` : "";
-
-  const unexp = r.unexplained.length ? `<details class="rp-sec"><summary class="rp-h">✖ Errors without a known explanation <span class="sub">(${fmtN(r.unexplained_kinds)} kinds, ${fmtN(r.unexplained_total)} lines)</span></summary>
-    <div class="card"><div class="sub" style="margin-bottom:8px">No rule recognises these, so there is no suggestion for them. The largest are listed; click one to see its lines. Add a rule for any that recur in <code>backend/${esc(r.rules_file)}</code>.</div>
-    ${unexplainedTable(r.unexplained, "ux")}</div></details>` : "";
-
+  const warns = byLevel("warning");
   const unexpW = r.unexplained_warnings.length ? `<details class="fold card"><summary><b>Warnings without a known explanation</b> <span class="sub">(${fmtN(r.unexplained_warnings_total)} lines)</span></summary>
     ${unexplainedTable(r.unexplained_warnings, "uw")}</details>` : "";
+  const warnSec = warns.length || unexpW ? `<h3 class="rp-h warning">${LEVEL.warning.icon} ${LEVEL.warning.head} <span class="sub">(${warns.length})</span></h3>` +
+    warns.map((f) => findingHtml(f, false)).join("") + unexpW : "";
 
-  const harmless = r.harmless.length ? `<details class="fold card"><summary><b>Known harmless messages, not counted as findings</b> <span class="sub">(${fmtN(r.harmless.reduce((s, h) => s + h.n, 0))} lines)</span></summary>
+  const info = byLevel("info");
+  const infoSec = info.length ? `<details class="rp-sec rp-noexport"><summary class="rp-h info">${LEVEL.info.icon} ${LEVEL.info.head} <span class="sub">(${info.length})</span></summary>${info.map((f) => findingHtml(f, false)).join("")}</details>` : "";
+
+  const harmless = r.harmless.length ? `<details class="fold card rp-noexport"><summary><b>Known harmless messages, not counted as findings</b> <span class="sub">(${fmtN(r.harmless.reduce((s, h) => s + h.n, 0))} lines)</span></summary>
     <table class="rp-mini">${r.harmless.map((h) => `<tr><td class="n">${fmtN(h.n)}</td><td><b>${esc(h.title)}</b><div class="sub">${esc(h.meaning)}</div></td></tr>`).join("")}</table></details>` : "";
 
-  $("#rp-body").innerHTML = head + none + sections + unexp + unexpW + harmless +
-    `<div class="sub" style="margin:12px 0 4px">${r.rules} rules from <code>backend/${esc(r.rules_file)}</code> · ${r.cached ? "from cache" : `built in ${(r.elapsed_ms / 1000).toFixed(1)} s`}</div>`;
+  $("#rp-body").innerHTML = head + bitSection(r) + layerSecs + warnSec + infoSec + harmless +
+    `<div class="sub rp-noexport" style="margin:12px 0 4px">${r.rules} rules from <code>backend/${esc(r.rules_file)}</code> · ${r.cached ? "from cache" : `built in ${(r.elapsed_ms / 1000).toFixed(1)} s`}</div>`;
   $("#rp-expand").textContent = "Expand all";
+}
+
+// BIT over the report's range, per machine (Int / Ana) and for the whole edge
+function bitSection(r) {
+  const b = r.bit;
+  if (!b) return "";
+  const rows = [...b.machines, ...(b.edge ? [b.edge] : [])];
+  const tr = (m) => `<tr${m.who === "Edge" ? ' class="tot"' : ""}><td><b>${esc(m.who === "Edge" ? "Edge (Int or Ana red)" : m.who)}</b><div class="sub">${esc(m.hosts.join(", "))}</div></td>
+    <td class="n">${fmtN(m.bad)}<div class="sub">of ${fmtN(m.checks)}</div></td>
+    <td class="n">${m.red_minutes ? `<b style="color:var(--sev-critical)">${esc(m.red)}</b>` : "0"}<div class="sub">${m.red_pct}% of ${esc(fmtDurMin(m.minutes))} with BIT results</div></td>
+    <td class="n">${fmtN(m.stretches)}</td>
+    <td>${m.longest ? `<b>${esc(m.longest.duration)}</b><div class="sub">${esc(short(m.longest.from))} → ${esc(short(m.longest.to))}</div>` : "—"}</td>
+    <td>${m.codes.slice(0, 5).map((c) => `<span class="tag" title="reported in ${fmtN(c.minutes)} minutes">${esc(bitCode(c.code))}</span>`).join(" ") || "—"}</td></tr>`;
+  const red = rows.some((m) => m.red_minutes);
+  return `<h3 class="rp-h ${red ? "critical" : ""}">BIT <span class="sub">built-in test of the edge machines (bit_status, a verdict about every 10 s) · red = a verdict with errors, as on the timeline's BIT strip</span></h3>
+    <div class="card"><table class="rp-mini rp-bit"><thead><tr><th>Machine</th><th class="n">Verdicts with errors</th><th class="n">Time red</th><th class="n">Red stretches</th><th>Longest red stretch</th><th>Error codes (most minutes first)</th></tr></thead>
+    <tbody>${rows.map(tr).join("")}</tbody></table>
+    <div class="sub" style="margin-top:6px">A red stretch goes on over gaps of up to ${b.gap_minutes} min without a BIT result; an OK verdict ends it.</div></div>`;
+}
+const fmtDurMin = (m) => T.dur(m * T.MIN);
+
+const SEC_TITLE = { edge: "Edge", network: "Switches", backend: "BE" };
+const SEC_SUB = { edge: "★ important services: the data path fiber → alert, the Int broker and recorder (important_services.toml)",
+  network: "Juniper switches", backend: "BE Kubernetes cluster" };
+// one layer of the report: how many critical / error lines, per service, the critical findings, the messages
+function layerSection(lay, s, crit) {
+  if (!s) return "";
+  const tot = s.critical + s.errors;
+  const count = `${s.critical ? `<b style="color:var(--sev-critical)">${fmtN(s.critical)} critical</b> · ` : `0 critical · `}<b>${fmtN(s.errors)}</b> error${s.errors === 1 ? "" : "s"}`;
+  const svc = s.services.length ? `<table class="rp-mini click" data-svc="${lay}"><thead><tr><th>${lay === "edge" ? "Service" : lay === "network" ? "Switch" : "Component"}</th><th class="n">Critical</th><th class="n">Errors</th><th class="n">Share</th><th>First → last</th></tr></thead><tbody>` +
+    s.services.map((x, i) => `<tr data-i="${i}" title="Show these lines"><td>${esc(lay === "network" ? x.host : x.component)}<div class="sub">${esc(lay === "network" ? x.component : x.host)}</div></td>
+      <td class="n">${x.critical ? `<b style="color:var(--sev-critical)">${fmtN(x.critical)}</b>` : "0"}</td>
+      <td class="n">${fmtN(x.errors)}${x.card_errors ? `<div class="sub">${fmtN(x.card_errors)} card LR comm.</div>` : ""}</td>
+      <td class="n">${tot ? Math.round((100 * (x.critical + x.errors)) / tot) : 0}%</td>
+      <td class="nowrap">${esc(short(x.first))}${short(x.first) !== short(x.last) ? ` → ${esc(short(x.last))}` : ""}</td></tr>`).join("") + `</tbody></table>` : "";
+  const msgs = s.messages.length ? `<details class="fold" ${lay === "edge" ? "open" : ""}><summary><b>Critical and error messages</b> <span class="sub">(${fmtN(s.message_kinds)} kinds${s.message_kinds > s.messages.length ? `, the ${s.messages.length} largest shown` : ""}; grouped by shape, numbers and IDs masked; click one for its lines)</span></summary>
+    <table class="rp-mini click" data-msg="${lay}"><thead><tr><th class="n">Lines</th><th>Where</th><th>When</th><th>Message</th></tr></thead><tbody>` +
+    s.messages.map((x, i) => `<tr data-i="${i}" title="Show these lines"><td class="n">${fmtN(x.n)}<div class="sub" style="color:${x.sev === "CRITICAL" ? "var(--sev-critical)" : "inherit"}">${esc(x.sev)}</div></td><td>${esc(x.host)}<div class="sub">${esc(x.component)}</div></td>
+      <td class="nowrap">${esc(short(x.first))}${short(x.first) !== short(x.last) ? `<div class="sub">→ ${esc(short(x.last))}</div>` : ""}</td><td class="ex">${esc(x.example)}${x.parts > 1 ? `<div class="sub">one ${x.parts}-line report</div>` : ""}</td></tr>`).join("") + `</tbody></table></details>` : "";
+  return `<h3 class="rp-h ${s.critical || crit.length ? "critical" : ""}">${SEC_TITLE[lay]} <span class="rp-count">${count}</span> <span class="sub">${SEC_SUB[lay]}</span></h3>
+    <div class="card rp-layer-sec" style="--lc:${LAYER_COLOR[lay]}">${tot ? `<div class="sub" style="margin-bottom:2px">${count} in ${s.services.length} ${lay === "network" ? "switch" : "service"}${s.services.length === 1 ? "" : lay === "network" ? "es" : "s"} · a multi-line report (RabbitMQ crash report, exception dump) counts once</div>${svc}${msgs}`
+      : `<div class="ok" style="color:var(--good-ink)">✓ No critical or error lines in this range.</div>`}
+    ${crit.length ? `<div class="rp-h critical" style="margin:14px 0 6px;font-size:13px">${LEVEL.critical.icon} Critical findings <span class="sub">(${crit.length})</span></div>${crit.map((f) => findingHtml(f, true)).join("")}` : ""}</div>`;
 }
 
 function findingHtml(f, open) {
@@ -653,6 +828,16 @@ function onReportClick(e) {
     setRange(a - pad, b + pad, { render: false });
     return showTab("timeline");
   }
+  const mt = e.target.closest("table[data-msg] tr[data-i], table[data-svc] tr[data-i]");
+  if (mt) {
+    const t = mt.closest("table"), lay = t.dataset.msg || t.dataset.svc, sec = r.sections[lay];
+    if (t.dataset.msg) {
+      const x = sec.messages[+mt.dataset.i];
+      return openEvents({ layer: lay, host: x.host, component: x.component, min_sev: x.sev, text: textFilterOf(x.example) }, S.from, S.to);
+    }
+    const x = sec.services[+mt.dataset.i];
+    return openEvents({ layer: lay, host: x.host, component: x.component, min_sev: x.card_errors ? "" : "ERROR", text: x.card_errors && !(x.errors - x.card_errors) ? "LR COMMUNICATION ERROR" : "" }, S.from, S.to);
+  }
   const tr = e.target.closest("table[data-ux] tr[data-i]");
   if (tr) {
     const list = tr.closest("table").dataset.ux === "ux" ? r.unexplained : r.unexplained_warnings;
@@ -670,6 +855,20 @@ function reportText() {
   if (r.important) L.push("Important edge services only.");
   L.push(`Verdict: ${VERDICT[r.verdict].text}. ${fmtN(r.totals.errors)} error lines, ${fmtN(r.totals.warnings)} warning lines.`);
   L.push("Layers: " + r.layers.filter((l) => l.present).map((l) => `${MAP_LABEL[l.layer]} ${l.lines ? (l.worst || "ok") : "no logs"}`).join(", "));
+  if (r.bit) {
+    L.push("", "== BIT");
+    for (const m of [...r.bit.machines, ...(r.bit.edge ? [r.bit.edge] : [])]) {
+      L.push(`${m.who === "Edge" ? "Edge (Int or Ana red)" : m.who}: ${fmtN(m.bad)} of ${fmtN(m.checks)} verdicts with errors, red ${m.red} (${m.red_pct}%) in ${m.stretches} stretch${m.stretches === 1 ? "" : "es"}` +
+        (m.longest ? `, longest ${m.longest.duration} (${short(m.longest.from)} -> ${short(m.longest.to)})` : "") +
+        (m.codes.length ? `, codes ${m.codes.slice(0, 5).map((c) => c.code).join(", ")}` : ""));
+    }
+  }
+  for (const l of r.layers.filter((x) => x.present)) {
+    const s = r.sections?.[l.layer];
+    if (!s) continue;
+    L.push("", `== ${SEC_TITLE[l.layer].toUpperCase()}${l.layer === "edge" ? " (important services)" : ""}: ${fmtN(s.critical)} critical, ${fmtN(s.errors)} errors`);
+    s.services.slice(0, 10).forEach((x) => L.push(`- ${x.host} / ${x.component}: ${fmtN(x.critical)} critical, ${fmtN(x.errors)} errors`));
+  }
   for (const lv of ["critical", "warning", "info"]) {
     const fs = r.findings.filter((f) => f.level === lv);
     if (!fs.length) continue;
@@ -681,10 +880,6 @@ function reportText() {
       L.push(`   Means: ${f.meaning}`);
       L.push(`   Check: ${f.suggestion}`);
     });
-  }
-  if (r.unexplained.length) {
-    L.push("", `== ERRORS WITHOUT A KNOWN EXPLANATION (top ${Math.min(10, r.unexplained.length)} of ${fmtN(r.unexplained_kinds)})`);
-    r.unexplained.slice(0, 10).forEach((x) => L.push(`- ${fmtN(x.n)} x ${x.host} / ${x.component}: ${x.example.split("\n")[0].slice(0, 160)}`));
   }
   return L.join("\n");
 }
@@ -702,6 +897,24 @@ async function copyReport() {
   setTimeout(() => { b.textContent = "Copy as text"; }, 1500);
 }
 
+// The main Timeline tab's chart (its current grouping and filters) for the report's range, as static HTML /
+// SVG for the exported file. Drawn off screen when the Timeline tab isn't the one showing.
+async function timelineSnapshot() {
+  const view = $("#v-timeline"), style = view.getAttribute("style");
+  view.setAttribute("style", `display:block;position:absolute;left:-20000px;top:0;width:${Math.max(900, Math.min(1200, $("#rp-body").clientWidth || 1150))}px`);
+  try {
+    await renderTimeline();
+    view.dataset.loaded = "1";
+    S.dirty.delete("timeline");
+    const b = $("#tl-body").cloneNode(true);
+    if (!$(".lanes", b)) return "";
+    $$(".brush, .hoverline", b).forEach((x) => x.remove());
+    $$("[title]", b).forEach((x) => x.removeAttribute("title"));
+    return `<div class="legend">${$("#tl-legend").innerHTML}</div><div style="margin-top:10px">${b.innerHTML}</div>`;
+  } catch { return ""; }
+  finally { style == null ? view.removeAttribute("style") : view.setAttribute("style", style); }
+}
+
 // Save the report as one self-contained .html file: the page's stylesheet inlined, every finding open,
 // and the buttons that only work inside the app taken out.
 async function exportReport() {
@@ -713,9 +926,8 @@ async function exportReport() {
     try { css = await (await fetch("style.css")).text(); } catch { /* the file still opens, just unstyled */ }
     const body = $("#rp-body").cloneNode(true);
     body.removeAttribute("id");
-    // short version: critical findings and warnings only. Drop "Worth knowing", the unexplained errors /
-    // warnings, the known harmless messages and the rules footer.
-    $$(":scope > details.rp-sec, :scope > details.fold, :scope > div.sub", body).forEach((x) => x.parentNode.removeChild(x));
+    // short version: drop "Worth knowing", the known harmless messages and the rules footer
+    $$(".rp-noexport", body).forEach((x) => x.parentNode.removeChild(x));
     if (!r.findings.some((f) => f.level === "critical" || f.level === "warning") && r.findings.length) {
       const ok = document.createElement("div");
       ok.className = "card";
@@ -729,6 +941,7 @@ async function exportReport() {
     $$("table.click", body).forEach((t) => t.classList.remove("click"));
     $$("[title]", body).forEach((x) => x.removeAttribute("title"));
 
+    const snap = await timelineSnapshot();
     const name = S.systems.find((x) => String(x.system) === String(S.system))?.settings?.name || "";
     const opts = [r.ignore_bit && "BIT checks left out", r.important && "important edge services only"].filter(Boolean).join(" · ");
     const title = `Catalogger report: system ${r.system}${name ? ` (${name})` : ""}`;
@@ -754,7 +967,9 @@ ${css.replace(/<\/style/gi, "<\\/style")}
   <div class="sub">${esc(r.from.slice(0, 16))} → ${esc(r.to.slice(0, 16))} UTC (${esc(r.duration)})${opts ? ` · ${esc(opts)}` : ""}</div>
   <div class="sub">Exported ${esc(new Date().toISOString().slice(0, 16).replace("T", " "))} UTC</div>
 </header>
-${body.innerHTML}
+${body.firstElementChild?.outerHTML || ""}
+${snap ? `<h3 class="rp-h">Timeline</h3><div class="card rp-snap">${snap}</div>` : ""}
+${[...body.children].slice(1).map((x) => x.outerHTML).join("\n")}
 </div>
 </body>
 </html>
@@ -1033,7 +1248,7 @@ const fmtDur = (sec) => sec == null ? "" : sec < 60 ? `${Math.max(1, Math.round(
 // progress of a data load: step 1 = reading the log files (app keeps working), step 2 = rebuilding the database (offline)
 function progressHtml(s) {
   const pr = s.progress;
-  const stepName = (stage) => stage === "parse" ? "Reading log files" : s.args?.full ? "Rebuilding the whole database" : "Adding them to the database";
+  const stepName = (stage) => stage === "parse" ? "Reading log files" : stage === "be" ? "Reading the BE snapshot" : s.args?.full ? "Rebuilding the whole database" : "Adding them to the database";
   if (!s.running) {
     if (s.ok) return `<div class="pdone ok">✓ Load finished${s.finished ? ` at ${esc(s.finished.slice(11, 16))}` : ""}</div>`;
     return `<div class="pdone bad">✖ Load stopped: ${esc(s.error || "see the log below")}</div>`;
@@ -1160,7 +1375,7 @@ async function launch(system, { keepRange = false } = {}) {
   $$("section.view").forEach((v) => v.removeAttribute("data-loaded"));
   S.dirty.clear(); S.qparams = {};
   CR.sel = null; CR.res = null; TL.res = null; EV.res = null;
-  $("#q-result").innerHTML = ""; $("#sql-result").innerHTML = ""; $("#cr-list").innerHTML = "";
+  $("#q-result").innerHTML = ""; $("#sql-result").innerHTML = ""; 
   $$("#v-data details.fold").forEach((d) => { d.open = false; });
   if (!$("#sql-text").dataset.edited) $("#sql-text").value = defaultSql();
   initSelects();
@@ -1189,10 +1404,11 @@ async function describeImportant() {
   let title;
   try {
     const r = await get("/api/important");
-    title = "Show only these edge services (switch and BE logs are not affected):\n\n" + r.hosts.map((h) =>
+    title = "Show only these edge services (BE logs are not affected):\n\n" + r.hosts.map((h) =>
       `${h.host}${h.machine ? ` (${h.machine})` : " (unknown machine: all services)"}\n  ${h.shown.join(", ") || "none"}` +
       (h.missing.length ? `\n  not found on this system: ${h.missing.join(", ")}` : "")).join("\n\n") +
-      `\n\nEdit the list in backend/${r.file}.`;
+      (r.hide_tags?.length ? `\n\nSwitches: everything but ${r.hide_tags.join(", ")}` : "") +
+      `\n\nEdit the lists in backend/${r.file}.`;
   } catch (e) { title = `Important logs only: ${e.message}`; }
   $$(".imp-label").forEach((l) => { l.title = title; });
 }
@@ -1258,6 +1474,7 @@ function bindControls() {
   $("#cr-warn").onchange = renderCritical;
   $("#cr-noise").onchange = renderCritical;
   $("#cr-map").onclick = onCriticalMapClick;
+  $("#cr-tl").onclick = onCriticalTimelineClick;
 
   // "Ignore BIT checks": one setting for Critical events and Report, remembered in this browser
   try { S.ignoreBit = localStorage.getItem("ignoreBit") === "1"; } catch { S.ignoreBit = false; }

@@ -265,6 +265,42 @@ textarea.sql { width: 100%; min-height: 140px; font-family: ui-monospace, Consol
 .chip.silent { background: var(--surface); border: 1px dashed var(--axis); color: var(--ink-2); }
 .chip:hover { filter: brightness(0.95); }
 .cr-filter { display: inline-flex; align-items: center; gap: 6px; background: var(--surface-2); border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+/* critical events timeline + root-cause drill-in */
+#cr-tl:empty { display: none; }
+.ct-list { max-height: 75vh; overflow-y: auto; border-top: 1px solid var(--border); font-size: 12px; }
+.ct-list:has(> .rca) { max-height: 75vh; }
+.ct-list.in { max-height: none; overflow: visible; border-top: 0; }
+.ct-day { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 600; padding: 6px 0 2px; }
+.ct-row { display: grid; grid-template-columns: 62px 56px 16px minmax(120px, 210px) minmax(0, 1fr) auto; gap: 6px; align-items: baseline;
+  padding: 3px 6px; border-left: 3px solid transparent; border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent); cursor: pointer; }
+.ct-row:hover { background: var(--surface-2); }
+.ct-row .ct-t { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.ct-row .ct-who { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ct-row .ct-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+.ct-row .ct-n { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ct-row.ct-crit { border-left-color: var(--sev-critical); } .ct-row.ct-crit .ct-i { color: var(--sev-critical); }
+.ct-row.ct-err { border-left-color: var(--sev-error); } .ct-row.ct-err .ct-i { color: var(--sev-error); }
+.ct-row.ct-warn { border-left-color: var(--sev-warning); } .ct-row.ct-warn .ct-i { color: var(--sev-warning); }
+.ct-row.ct-silent { border-left: 3px dashed var(--axis); }
+.ct-row.lifecycle .ct-msg, .ct-row.reboot .ct-msg { color: var(--ink); font-weight: 600; }
+.ct-list.in .ct-row { grid-template-columns: 62px 56px 16px minmax(120px, 190px) minmax(0, 1fr) auto auto; }
+.ct-row .hop { font-size: 11px; color: var(--muted); background: var(--surface-2); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
+.hop.self { color: var(--accent); } .hop.rel { font-style: italic; }
+.ct-mark { grid-column: 1 / -1; justify-self: end; font-size: 11px; font-weight: 650; margin-top: -2px; }
+.ct-mark.root { color: var(--sev-critical); } .ct-mark.ev { color: var(--accent); }
+.ct-row.is-root { background: color-mix(in srgb, var(--sev-critical) 9%, transparent); }
+.ct-row.is-ev { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.rca { margin: 4px 0 10px 24px; padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; background: var(--page); cursor: default; }
+.rca-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.rca-note { padding: 6px 8px; border-radius: 6px; margin-bottom: 8px; background: var(--surface-2); font-size: 12px; }
+.rca-bg { margin-top: 8px; font-size: 12px; } .rca-bg summary { cursor: pointer; color: var(--muted); }
+.rca-bg .ct-row { opacity: 0.75; }
+.rca-chain { margin-top: 8px; }
+@media (max-width: 900px) {
+  .ct-row, .ct-list.in .ct-row { grid-template-columns: 58px 14px minmax(0, 1fr); }
+  .ct-row .ct-msg, .ct-row .ct-n, .ct-row .hop { grid-column: 2 / -1; white-space: normal; }
+  .rca { margin-left: 0; }
+}
 @media (max-width: 900px) {
   .flowmap { grid-template-columns: 1fr; }
   .flow-arrow svg { transform: rotate(90deg); }
@@ -386,6 +422,10 @@ details.finding .sugg > div:last-child { background: color-mix(in srgb, var(--ac
   details.finding .fx { grid-template-columns: 1fr; gap: 2px; }
 }
 
+.rp-count { font-weight: 500; font-size: 13px; color: var(--ink); margin-left: 6px; }
+.rp-layer-sec { border-left: 3px solid var(--lc); }
+table.rp-mini tr.tot td { border-top: 2px solid var(--grid); }
+.rp-snap .lane svg { cursor: default; }
 table.rp-mini { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
 table.rp-mini th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 8px; border-bottom: 1px solid var(--grid); }
 table.rp-mini td { padding: 5px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
@@ -428,3 +468,29 @@ details.rp-sec > summary:hover { background: var(--surface-2); }
 /* ---------- switch reboots on the Critical events map */
 .host-box .boot { font-size: 11px; color: var(--muted); margin: 2px 0 4px; }
 .host-box .boot.in { color: var(--accent); font-weight: 600; }
+
+/* pz-log-investigator categories + RCA box (Critical events timeline) */
+.ct-sec { margin: 10px 0 2px; padding-top: 6px; border-top: 1px solid var(--border); }
+.ct-sec:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.ct-tl { font-variant-numeric: tabular-nums; color: var(--muted); }
+.ct-row.hard .ct-msg { color: var(--ink); font-weight: 700; }
+.ct-cat { margin-right: 5px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
+.ct-cat.r-hard_break { background: color-mix(in srgb, var(--sev-critical) 16%, transparent); color: var(--sev-critical); }
+.ct-cat.r-cause { background: color-mix(in srgb, var(--sev-error) 14%, transparent); color: var(--sev-error); }
+.ct-cat.r-stress { background: color-mix(in srgb, var(--sev-warning) 18%, transparent); }
+.ct-cat.r-recovery { background: color-mix(in srgb, var(--good-ink) 14%, transparent); color: var(--good-ink); }
+.ct-cat.r-symptom, .ct-cat.r-config_debt, .ct-cat.r-noise { color: var(--muted); }
+.rca-box { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; font-size: 12px; overflow: hidden; }
+.rca-step { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; padding: 6px 8px; border-top: 1px solid var(--border); }
+.rca-step:first-child { border-top: 0; }
+.rca-step.root { background: color-mix(in srgb, var(--sev-critical) 9%, transparent); }
+.rca-box.weak .rca-step.root { background: color-mix(in srgb, var(--sev-warning) 15%, transparent); }
+.rca-step.warn { background: color-mix(in srgb, var(--sev-warning) 10%, transparent); }
+.rca-k { font-weight: 700; color: var(--ink-2); }
+.rca-item { margin: 1px 0; overflow-wrap: anywhere; }
+.rca-t { font-variant-numeric: tabular-nums; margin-right: 4px; } .rca-lt { color: var(--muted); }
+.rca-step .sub { display: block; }
+@media (max-width: 900px) {
+  .ct-row .ct-tl { display: none; }
+  .rca-step { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
