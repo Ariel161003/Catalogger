@@ -160,7 +160,7 @@ def clear_cache():
 
 def build(db, system: str, start: dt.datetime, end: dt.datetime, ignore_bit: bool = False,
           layers: tuple = tuple(LAYERS), extra_sql: str | None = None, drop: frozenset = frozenset(),
-          ev_sql: str | None = None) -> dict:
+          ev_sql: str | None = None, sel=important.NO_SEL) -> dict:
     """The report, cached until the system's database or the rules file changes.
     "Important logs only": `extra_sql` filters the summary table, `drop` = (host, component) pairs left out of
     the grouped messages (filtering those in Python is much faster than in the raw-line SQL), `ev_sql` = a cheap
@@ -170,12 +170,12 @@ def build(db, system: str, start: dt.datetime, end: dt.datetime, ignore_bit: boo
         db_stamp = os.stat(db.path).st_mtime
     except OSError:
         db_stamp = None
-    key = (str(db.path), db_stamp, RULES._mtime, system, start, end, ignore_bit, layers, extra_sql, ev_sql)
+    key = (str(db.path), db_stamp, RULES._mtime, system, start, end, ignore_bit, layers, extra_sql, ev_sql, sel)
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
     if hit:
         return {**hit, "cached": True}
-    r = _build(db, system, start, end, rules, ignore_bit, layers, extra_sql, drop, ev_sql)
+    r = _build(db, system, start, end, rules, ignore_bit, layers, extra_sql, drop, ev_sql, sel)
     with _CACHE_LOCK:
         _CACHE[key] = r
         while len(_CACHE) > _CACHE_SIZE:
@@ -185,7 +185,7 @@ def build(db, system: str, start: dt.datetime, end: dt.datetime, ignore_bit: boo
 
 def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Rule], ignore_bit: bool = False,
            layers: tuple = tuple(LAYERS), extra_sql: str | None = None, drop: frozenset = frozenset(),
-           ev_sql: str | None = None) -> dict:
+           ev_sql: str | None = None, sel=important.NO_SEL) -> dict:
     t0 = time.perf_counter()
     layers = tuple(l for l in LAYERS if l in layers)  # the layers this system has (system.toml); fixed names
     lay_sql = f"layer IN ({', '.join(repr(l) for l in layers)})"     # raw lines (ev)
@@ -292,7 +292,7 @@ def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Ru
     findings += _burst_findings(db, system, start, end, minutes, keep)
 
     # ---- per layer: errors and critical lines per service, and the messages behind them
-    sections = _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit)
+    sections = _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit, sel)
 
     findings.sort(key=lambda f: (LEVEL_RANK[f["level"]], -f.get("n", 0)))
     for i, f in enumerate(findings):
@@ -335,7 +335,7 @@ def _build(db, system: str, start: dt.datetime, end: dt.datetime, rules: list[Ru
 MAX_MESSAGES = 40   # message shapes listed per layer
 
 
-def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit) -> dict:
+def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit, sel=important.NO_SEL) -> dict:
     """Per layer: CRITICAL / ERROR lines per service, and the message shapes behind them (top MAX_MESSAGES,
     critical first). The edge is limited to the important services by `extra_sql` (server.api_report).
     The interrogator card's LR communication errors are logged below ERROR level but count as errors,
@@ -356,7 +356,7 @@ def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit) -> di
             FROM marker_minute WHERE system = ? AND subject = 'lr_comm'
               AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP)) AND minute <= ?
             GROUP BY ALL""", [system, start, end])
-        msgs += [dict(c, card=True) for c in card if important.is_important(c["host"], c["component"])]   # no tag column here
+        msgs += [dict(c, card=True) for c in card if important.is_important(c["host"], c["component"], sel)]   # no tag column here
     by: dict = {}
     for m in msgs:
         x = by.get((m["layer"], m["host"], m["component"]))

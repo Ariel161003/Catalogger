@@ -200,5 +200,57 @@
    "",
    null
   ]
+ },
+ {
+  "input": "prisma_logs/forwarder_11.36.10527.log.2026-01-27",
+  "kind": "pz",
+  "component": "forwarder",
+  "opts": {},
+  "component_of": [
+   "forwarder",
+   "11.36.10527"
+  ]
+ },
+ {
+  "input": "prisma_logs/ml_algo11.22.9617.log.2025-08-24",
+  "kind": "pz",
+  "component": "ml_algo",
+  "opts": {},
+  "component_of": [
+   "ml_algo",
+   "11.22.9617"
+  ]
+ },
+ {
+  "input": "prisma_logs/pz.bit_status.log.2026-03-31",
+  "kind": "pz",
+  "component": "pz.bit_status",
+  "opts": {},
+  "component_of": [
+   "pz.bit_status",
+   null
+  ]
+ },
+ {
+  "input": "prisma_logs/MatrixMS.11.22.9617.log",
+  "kind": "pz",
+  "component": "matrixms",
+  "opts": {},
+  "component_of": [
+   "MatrixMS",
+   "11.22.9617"
+  ]
+ },
+ {
+  "input": "prisma_logs/supervisor-2026-04-13_15-02-00.log",
+  "kind": "pz",
+  "component": "supervisor",
+  "opts": {
+   "split_embedded": true
+  },
+  "component_of": [
+   "supervisor",
+   null
+  ]
  }
 ]

@@ -18,3 +18,8 @@ prisma_logs/backoffice_v2_nginx_error.log
 prisma_logs/w32tm.log
 something/unknown.bin
 prisma_logs/
+prisma_logs/forwarder_11.36.10527.log.2026-01-27
+prisma_logs/ml_algo11.22.9617.log.2025-08-24
+prisma_logs/pz.bit_status.log.2026-03-31
+prisma_logs/MatrixMS.11.22.9617.log
+prisma_logs/supervisor-2026-04-13_15-02-00.log

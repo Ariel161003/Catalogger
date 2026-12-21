@@ -6,7 +6,7 @@ Stage 2: DuckDB loads the Parquet into tables, normalises timestamps to UTC,
 and loads the side data (alerts CSV, prp2 recording metadata, config files).
 
 Usage:
-    python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch,be]
+    python db/ingest/ingest.py --root <site-day folder> [--workers 16] [--only ana,int,switch,be] [--from D --to D]
 BE Elasticsearch snapshot folders are read through a private, temporary Elasticsearch (be_snapshot.py).
     python db/ingest/ingest.py --build-only    # rebuild tables from the staging cache, no re-parse
     python db/ingest/ingest.py --sql-only      # only re-apply db/views.sql + db/derived.sql
@@ -74,19 +74,36 @@ SCHEMAS = {
     ]),
 }
 
-_VER = re.compile(r"_(\d+\.\d+\.\d+)")
+# version tag: "_11.63.11995" (current), also "11.36.10527" glued to the name or after a dot (older pz: collector11.36...)
+_VER = re.compile(r"[_.]?(\d+\.\d+\.\d+)")
 _DATE = re.compile(r"[._-]?\d{4}-\d\d-\d\d(?:_\d\d-\d\d-\d\d)?|[._-]?\d\d-\d\d-\d{4}")
 
 
 def component_of(name: str) -> tuple[str, str | None]:
-    """forwarder_analyser_11.63.11995.2026-11-19.log -> ('forwarder_analyser', '11.63.11995')"""
+    """forwarder_analyser_11.63.11995.2026-11-19.log -> ('forwarder_analyser', '11.63.11995');
+    older rotation names too: forwarder_11.36.10527.log.2026-01-27 -> ('forwarder', '11.36.10527')"""
     base = name.rsplit("/", 1)[-1]
     ver = _VER.search(base)
     c = _VER.sub("", base)
     c = re.sub(r"\.log(\.\d+)?$", "", c)
     c = _DATE.sub("", c)
+    c = re.sub(r"\.log$", "", c)          # "<name>.log.<date>": the date came after .log
     c = c.strip("._-")
     return c or base, ver[1] if ver else None
+
+
+_NAME_DATE = re.compile(r"(?<!\d)(?:(\d{4})[-_](\d\d)[-_](\d\d)|(\d\d)-(\d\d)-(\d{4}))(?!\d)")
+
+
+def name_date(member: str):
+    """The date in a log file's path (YYYY-MM-DD, YYYY_MM_DD, DD-MM-YYYY), the last one; None if none."""
+    import datetime as dt
+    for m in reversed(list(_NAME_DATE.finditer(member))):
+        try:
+            return dt.date(int(m[1]), int(m[2]), int(m[3])) if m[1] else dt.date(int(m[6]), int(m[5]), int(m[4]))
+        except ValueError:
+            continue
+    return None
 
 
 def classify(member: str):
@@ -147,14 +164,23 @@ def _sniff_encoding(head: bytes) -> str:
     return "utf-8"
 
 
+def long_path(path: str) -> str:
+    """Windows refuses paths over 260 characters unless they are given in its long-path form, with a
+    backslash-backslash-question-mark prefix (pz install logs under deployment/command_logs/ have very long names)."""
+    if os.name != "nt" or len(path) < 240 or path.startswith("\\\\?\\"):
+        return path
+    path = os.path.abspath(path)
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
 def open_text(zip_path: str | None, member: str | None, path: str | None):
     """-> (zipfile or None, text stream) for a log file on disk or inside a zip, with its encoding detected."""
     zf = None
     if zip_path:
-        zf = zipfile.ZipFile(zip_path)
+        zf = zipfile.ZipFile(long_path(zip_path))
         raw = io.BufferedReader(zf.open(member))
     else:
-        raw = open(path, "rb")
+        raw = open(long_path(path), "rb")
     enc = _sniff_encoding(raw.peek(64)[:64])
     return zf, io.TextIOWrapper(raw, encoding=enc, errors="replace", newline="")
 
@@ -279,11 +305,25 @@ class Container:
                                  for f in sorted(self.path.rglob("*")) if f.is_file()]
         return self._members
 
-    def read(self, member: str) -> bytes:
+    raw = False
+
+    def locate(self, member: str) -> tuple[str | None, str | None, str | None]:
+        """Where a member's bytes are: (zip file, name inside it, None) or (None, None, file path)."""
         if self.is_zip:
-            with zipfile.ZipFile(self.path) as zf:
-                return zf.read(self.zip_name(member))
-        return (self.path / member).read_bytes()
+            return str(self.path), self.zip_name(member), None
+        return None, None, str(self.path / member)
+
+    def mtime(self, member: str) -> float | None:
+        """Modification time of a member's source, for containers whose files keep growing (raw log folders);
+        None: a member never changes once exported."""
+        return None
+
+    def read(self, member: str) -> bytes:
+        zp, inner, path = self.locate(member)
+        if zp:
+            with zipfile.ZipFile(long_path(zp)) as zf:
+                return zf.read(inner)
+        return Path(long_path(path)).read_bytes()
 
     def zip_name(self, member: str) -> str:
         """The name inside the zip of a member returned by members()."""
@@ -312,6 +352,156 @@ class Container:
         elif self.host and self.host.lower().startswith("prisma") or (not self.host and re.search(r"(^|[^a-z])int", h)):
             self.folder, self.source = "Int", "int"
         return self.source is not None
+
+
+# ------------------------------------------------------------------ raw log folders
+# A raw log folder is a copy of an edge machine's own pz log folder, not an extracted_logs export: the log
+# files sit directly in it (plus preprocessor/, rabbit_management.log/, ...), older days are in daily
+# rotation zips (logs_from_<date>.zip, logs_from_<component>.<date>.zip), and there is no system_config/.
+# Its files are read as if they were in an export's prisma_logs/, a rotation zip as the logs_from_<...>/
+# folder an export unzips it into, so the same parsers and component names apply.
+RAW_ZIP = re.compile(r"^logs_from_.+\.zip$", re.I)
+# file names only pz writes (a switch capture such as 50.0.0.250.log never matches)
+RAW_MARKER = re.compile(r"""^(?: supervisor(?:[-_.].*)?\.log.* | rabbit\.log.* | telegraf.*\.log.* | mongod\.log.*
+                              | pz\..+\.log.* | logs_from_.+\.zip | [a-z][\w-]*?\d+\.\d+\.\d+.*\.log.* )$""", re.I | re.X)
+RAW_MARKER_DIRS = {"preprocessor", "rabbit_management.log"}
+# sub-folders that tell classify() what a file is; every other folder level (logs/, logs_from_<...>/, copies)
+# is dropped from a raw folder's member names
+RAW_KEEP_DIRS = {"preprocessor", "rabbit_management.log", "deployment", "command_logs", "autocfg_logs",
+                 "metrics", "system_config", "event_viewer_logs"}
+RAW_MIN_MARKERS = 3
+# which machine a raw folder is, when its folder names don't say: services only one of them runs
+INT_SERVICES = re.compile(r"^(?:preprocessor|f16|decimator|prp_recorder|peripherals|otdr[xy]_recorder|udp_forwarder_sender)", re.I)
+ANA_SERVICES = re.compile(r"^(?:collector|externalizer|ml_algo|heatmap_recorder|udp_forwarder_receiver)", re.I)
+HOST_IN_PATH = re.compile(r"(?:^|[^a-z0-9])(?:prisma|analyzer)-(\d+)-(\d+)(?![0-9])", re.I)
+INT_WORD = re.compile(r"interrogator|(?:^|[^a-z])int(?:[^a-z]|$)", re.I)
+ANA_WORD = re.compile(r"analy[sz]er|(?:^|[^a-z])ana(?:[^a-z]|$)", re.I)
+
+
+def _is_raw_dir(d: Path) -> bool:
+    """A folder holding pz log files directly (by their names; no file is opened)."""
+    n = 0
+    try:
+        for e in os.scandir(d):
+            if e.is_dir() and e.name.lower() in RAW_MARKER_DIRS or e.is_file() and RAW_MARKER.match(e.name):
+                n += 1
+                if n >= RAW_MIN_MARKERS:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+class RawFolder(Container):
+    """A raw log folder of one edge machine (see above). Members are named prisma_logs/<path in the folder>,
+    and the members of a rotation zip prisma_logs/<zip path without .zip>/<name in the zip>."""
+    raw = True
+
+    def __init__(self, path: Path):
+        super().__init__(path)
+        self.is_zip = False
+        self._loc: dict[str, tuple[str | None, str | None, str | None, float]] = {}
+
+    def members(self) -> list[tuple[str, int]]:
+        if self._members is not None:
+            return self._members
+        files, zips = [], []          # (path, size, mtime): os.scandir gets size and time with the listing
+
+        def walk(d: Path):
+            try:
+                entries = sorted(os.scandir(d), key=lambda e: e.name)
+            except OSError as e:
+                print(f"WARNING: {d} not readable ({e}); skipped", flush=True)
+                return
+            for e in entries:
+                if e.is_dir():
+                    walk(Path(e.path))
+                elif e.is_file():
+                    st = e.stat()
+                    (zips if RAW_ZIP.match(e.name) else files).append((Path(e.path), st.st_size, st.st_mtime))
+        walk(self.path)
+
+        def listing(z):
+            try:
+                with zipfile.ZipFile(z[0]) as zf:
+                    return [(i.filename, i.file_size) for i in zf.infolist() if not i.is_dir()]
+            except (OSError, zipfile.BadZipFile) as e:
+                print(f"WARNING: {z[0]} not readable as a zip ({e}); skipped", flush=True)
+                return []
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(16) as ex:          # thousands of small zips on a share: list them in parallel
+            listings = list(ex.map(listing, zips))
+        # The same log is often there several times: a folder copied into itself (logs/ inside the log folder),
+        # a day both as a loose file and in its logs_from_<...>.zip. Each file gets one name, whichever copy or
+        # zip it came from (its file name, under the folders the classifier looks at), and one copy is read:
+        # the newest of a live log (still growing), the largest of a dated one. The name is also the staging id,
+        # so another copy of the same machine's folder loaded later doesn't add the same day again.
+        best: dict[str, tuple] = {}
+        cands = [(p.relative_to(self.path).parts[:-1], p.name, size, mt, (None, None, str(p)))
+                 for p, size, mt in files]
+        for (z, _, mt), names in zip(zips, listings):
+            dirs = z.relative_to(self.path).parts[:-1]
+            for name, size in names:
+                parts = name.replace("\\", "/").split("/")
+                cands.append((dirs + tuple(parts[:-1]), parts[-1], size, mt, (str(z), name, None)))
+        dups = 0
+        for dirs, name, size, mt, loc in cands:
+            keep = [d for d in dirs if d.lower() in RAW_KEEP_DIRS]
+            m = "prisma_logs/" + "/".join(keep + [name])
+            rank = (size, mt) if name_date(name) else (mt, size)
+            if m in best:
+                dups += 1
+                if rank <= best[m][0]:
+                    continue
+            best[m] = (rank, size, mt, loc)
+        out = []
+        for m in sorted(best):
+            _, size, mt, loc = best[m]
+            self._loc[m] = (*loc, mt)
+            out.append((m, size))
+        if dups:
+            print(f"  {self.path.name}: {dups} duplicate copies of log files (same file in several places or "
+                  f"zips) read once", flush=True)
+        self._members = out
+        return out
+
+    def locate(self, member: str):
+        self.members()
+        return self._loc[member][:3]
+
+    def mtime(self, member: str) -> float | None:
+        self.members()
+        return self._loc[member][3]
+
+    def zip_name(self, member: str) -> str:
+        return self.locate(member)[1]
+
+    @property
+    def key(self) -> str:
+        # the same machine's folder copied again later (more days, another path) maps to the same staging files
+        return f"{self.folder}/raw/{self.host or '?'}"
+
+    def identify(self) -> bool:
+        """Int or Ana: from the nearest folder name that says (logs interrogator, Ana, ...), else from the
+        services in it. The machine name from a prisma-210-1051 / analyzer-210-1051 folder in the path."""
+        side = None
+        for part in [self.path.name] + [p.name for p in self.path.parents]:
+            i, a = bool(INT_WORD.search(part)), bool(ANA_WORD.search(part))
+            if i != a:
+                side = "int" if i else "ana"
+                break
+        if side is None:
+            names = [m.rsplit("/", 1)[-1] for m, _ in self.members()]
+            ni = sum(1 for n in names if INT_SERVICES.match(n))
+            na = sum(1 for n in names if ANA_SERVICES.match(n))
+            side = "int" if ni > na else "ana" if na > ni else None
+        if side is None:
+            return False
+        self.source, self.folder = side, "Int" if side == "int" else "Ana"
+        h = HOST_IN_PATH.search(self.path.as_posix())
+        if h:
+            self.host = f"{'prisma' if side == 'int' else 'analyzer'}-{h[1]}-{h[2]}"
+        return True
 
 
 @dataclass
@@ -412,6 +602,8 @@ def discover(root: Path, max_depth: int = 6) -> Found:
                 found.be_snapshots.append(p)
             elif low == "hm" or any(p.glob("*/*-info.json")) and any(p.glob("*/*.prp2")):
                 found.hm.append(p)
+            elif _is_raw_dir(p):              # a machine's own log folder: everything under it is that machine's
+                add_export(p, raw=True)
             elif depth < max_depth:
                 walk(p, depth + 1)
             else:
@@ -428,15 +620,19 @@ def discover(root: Path, max_depth: int = 6) -> Found:
         else:
             found.skipped.append(p)
 
-    def add_export(p: Path):
-        c = Container(p)
+    def add_export(p: Path, raw: bool = False):
+        c = RawFolder(p) if raw else Container(p)
         if not c.identify():
-            print(f"WARNING: {p} looks like an edge export but its machine (Ana / Int) is unknown; skipped", flush=True)
+            what = "a raw edge log folder" if raw else "an edge export"
+            print(f"WARNING: {p} looks like {what} but its machine (Ana / Int) is unknown (no 'interrogator' / "
+                  f"'analyzer' in its path and no service that tells); skipped", flush=True)
             found.skipped.append(p)
             return
         prev = seen_keys.get(c.key)
         if prev is None or (c.is_zip and not prev.is_zip):     # same export zipped and unzipped: read it once
             seen_keys[c.key] = c
+        elif c.raw:
+            print(f"WARNING: {p} is a second raw log folder of {c.host or c.folder}; only {prev.path} is read", flush=True)
 
     # the chosen path itself may already be the thing: an unzipped export (prisma_logs/ + system_config/
     # directly inside), a BE snapshot, a recordings folder, or a single file (export zip, switch capture)
@@ -462,15 +658,84 @@ def detect_system(found: Found, forced: str | None) -> str | None:
     return next(iter(systems), None)
 
 
-def plan(found: Found, staging: Path, only: set[str], switch_tz: str, system: str):
+def in_range(member: str, mtime: float | None, frm, to) -> bool:
+    """--from / --to: a file dated in its name is in when that date is in the range; a file without a date (a live
+    log, still being written) when it was written to on or after --from."""
+    if frm is None and to is None:
+        return True
+    import datetime as dt
+    d = name_date(member)
+    if d is None:
+        return mtime is None or frm is None or dt.date.fromtimestamp(mtime) >= frm
+    return (frm is None or d >= frm) and (to is None or d <= to)
+
+
+_HOST_MENTION = re.compile(rb"(?<![\w-])((prisma|analyzer)-\d+-(\d+))(?![\d])", re.I)
+
+
+def host_mentions(c: Container, n_files: int = 30, head: int = 1_000_000):
+    """Machine names (prisma-210-1058 / analyzer-210-1058) of this machine's own kind that its logs print, with how
+    often: from the start of its smallest log files. Cached on the container."""
+    from collections import Counter
+    if getattr(c, "_mentions", None) is not None:
+        return c._mentions
+    want = b"prisma" if c.source == "int" else b"analyzer"
+    names = Counter()
+    logs = sorted(((m, s) for m, s in c.members() if classify(m)[0] not in ("skip", "config") and s), key=lambda x: x[1])
+    for m, _ in logs[:n_files]:
+        try:
+            zp, inner, path = c.locate(m)
+            if zp:
+                with zipfile.ZipFile(long_path(zp)) as zf, zf.open(inner) as fh:
+                    data = fh.read(head)
+            else:
+                with open(long_path(path), "rb") as fh:
+                    data = fh.read(head)
+        except (OSError, zipfile.BadZipFile, KeyError):
+            continue
+        for x in _HOST_MENTION.finditer(data):
+            if x[2].lower() == want:          # the machine's own kind: an Int log names its Int first
+                names[x[1].decode().lower()] += 1
+    c._mentions = names
+    return names
+
+
+def suggest_system(found: Found):
+    """For edge logs whose machine is unknown: the system their own lines mention most. -> (system, why) or None.
+    Only a suggestion: the user confirms it."""
+    from collections import Counter
+    votes, names = Counter(), Counter()
+    for c in found.exports:
+        if c.host:
+            continue
+        for name, n in host_mentions(c).items():
+            votes[name.rsplit("-", 1)[1]] += n
+            names[name] += n
+    if not votes:
+        return None
+    best, n = votes.most_common(1)[0]
+    total = sum(votes.values())
+    shown = ", ".join(f"{k} ({v:,}x)" for k, v in names.most_common(3))
+    return best, f"{shown}; {100 * n // total}% of the mentions are system {best}"
+
+
+def plan(found: Found, staging: Path, only: set[str], switch_tz: str, system: str, frm=None, to=None):
     tasks, configs, manifest = [], [], []
     for c in found.exports:
         if c.source not in only:
             continue
-        host = c.host or EDGE_SOURCES[c.folder][1]
+        # a raw folder whose path doesn't name the machine: prisma-<system> / analyzer-<system>
+        host = c.host
+        if not host and c.raw and system:     # the name its logs print for this system, else prisma-/analyzer-<system>
+            kind = "prisma" if c.source == "int" else "analyzer"
+            known = [n for n, _ in host_mentions(c).most_common() if n.endswith(f"-{system}")]
+            host = known[0] if known else f"{kind}-{system}"
+        host = host or EDGE_SOURCES[c.folder][1]
         source = c.source
         for member, size in c.members():
             kind, comp, opts = classify(member)
+            if kind != "config" and not in_range(member, c.mtime(member), frm, to):
+                continue
             manifest.append({"system": system, "source": source, "host": host, "container": str(c.path),
                              "file": member, "size": size, "kind": kind, "component": comp})
             if kind == "skip":
@@ -478,14 +743,13 @@ def plan(found: Found, staging: Path, only: set[str], switch_tz: str, system: st
             if kind == "config":
                 configs.append((system, source, host, c, member))
                 continue
+            zp, inner, path = c.locate(member)
             # id from source/host/export name/member (not the absolute path), so the same export read from
             # F:, from the share, or unzipped maps to the same staging file instead of being loaded twice
-            tasks.append({"id": tid(source, host, c.key, member),
-                          "zip": str(c.path) if c.is_zip else None, "member": c.zip_name(member) if c.is_zip else None,
-                          "path": None if c.is_zip else str(c.path / member),
+            tasks.append({"id": tid(source, host, c.key, member), "zip": zp, "member": inner, "path": path,
                           "kind": kind, "component": comp, "opts": opts,
                           "source": source, "host": host, "file": member, "system": system,
-                          "staging": str(staging), "size": size})
+                          "staging": str(staging), "size": size, "mtime": c.mtime(member)})
     if "switch" in only:
         for p in found.switch_logs:
             key, ip, _ = switch_capture(p)
@@ -505,7 +769,8 @@ def plan(found: Found, staging: Path, only: set[str], switch_tz: str, system: st
 def report(found: Found, root: Path):
     rel = lambda p: str(p.relative_to(root)) if p != root else "."
     for c in found.exports:
-        print(f"  edge export  {c.source:3s} {c.host or '?':20s} {rel(c.path)} ({'zip' if c.is_zip else 'folder'})", flush=True)
+        kind = "raw log folder" if c.raw else "zip" if c.is_zip else "folder"
+        print(f"  edge export  {c.source:3s} {c.host or '?':20s} {rel(c.path)} ({kind})", flush=True)
     for p in found.switch_logs:
         print(f"  switch log   {rel(p)}", flush=True)
     for p in found.alerts:
@@ -533,14 +798,15 @@ def build(db_path: Path, staging: Path, root: Path, configs, manifest, only, sys
     con = open_db(db_path)
     con.execute("SET preserve_insertion_order=false")
     ensure_system_columns(con, default_system)
-    sg = staging.as_posix()
-
     def has(table):
         return any((staging / table).glob("*.parquet"))
 
     def staged(table):
-        """FROM clause + system expression for a staging table (old staging files have no system column)."""
-        src = f"read_parquet('{sg}/{table}/*.parquet', union_by_name=true)"
+        """FROM clause + system expression for a staging table (old staging files have no system column).
+        The files are listed by name, as incremental.py does: DuckDB's own wildcard search finds nothing in a
+        network folder (//server/share/...), where the databases live."""
+        files = incremental.staged_files(staging, table)
+        src = f"read_parquet([{', '.join(incremental._q(p.as_posix()) for p in files)}], union_by_name=true)"
         cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
         sysx = f"coalesce(system, '{default_system}')" if "system" in cols else f"'{default_system}'"
         excl = "system, ts, tz" if "system" in cols else "ts, tz"
@@ -666,12 +932,18 @@ def build(db_path: Path, staging: Path, root: Path, configs, manifest, only, sys
 
     # config files as text (read everything first, so a vanished drive keeps the previous rows)
     rows = [] if configs is not None else None
-    try:
-        for c_sys, source, host, container, member in configs or []:
+    bad = []
+    for c_sys, source, host, container, member in configs or []:
+        try:
             data = container.read(member)
-            rows.append((c_sys, source, host, str(container.path), member, redact(data[:2_000_000].decode("utf-8", "replace"))))
-    except OSError as e:
-        print(f"WARNING: config files unreadable ({e}); keeping previous config_files rows", flush=True)
+        except (OSError, KeyError, zipfile.BadZipFile) as e:    # one unreadable file: skip it, keep the others
+            bad.append(f"{member} ({type(e).__name__})")
+            continue
+        rows.append((c_sys, source, host, str(container.path), member, redact(data[:2_000_000].decode("utf-8", "replace"))))
+    if bad:
+        print(f"WARNING: {len(bad)} config file(s) unreadable, skipped: {'; '.join(bad[:3])}{' ...' if len(bad) > 3 else ''}", flush=True)
+    if configs and not rows:     # none readable (drive gone?): keep what the database has
+        print("WARNING: no config file readable; keeping previous config_files rows", flush=True)
         rows = None
     if rows:   # replace the same config file of the same machine; other machines' / loads' configs stay
         con.executemany("DELETE FROM config_files WHERE system = ? AND host = ? AND path = ?",
@@ -714,16 +986,18 @@ def build(db_path: Path, staging: Path, root: Path, configs, manifest, only, sys
             info = next(d.glob("*-info.json"), None)
             j = json.loads(info.read_text(encoding="utf-8")) if info else {}
             parent = j.get("parent") or {}
-            prp = sorted(d.glob("*.prp2"))
-            for f in prp:
-                m = re.match(r"(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)", f.stem)
+            # names and sizes from one listing per folder (os.scandir): a recording has thousands of files, and a
+            # stat per file over a share took hours (181,000 files on system 1051)
+            prp = sorted((e.name, e.stat().st_size) for e in os.scandir(d) if e.name.endswith(".prp2") and e.is_file())
+            for name, size in prp:
+                m = re.match(r"(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)", name[:-5])
                 ts = f"{m[1]} {m[2]}:{m[3]}:{m[4]}.{m[5]}" if m else None
-                files_rows.append((system, d.name, f.name, ts, ts, f.stat().st_size))
+                files_rows.append((system, d.name, name, ts, ts, size))
             rec_rows.append((system, d.name, j.get("layer_type"), j.get("sw_version"),
                              (parent.get("start_time") or "").replace("T", " ")[:26] or None,
                              parent.get("recording_timezone"), j.get("cmd"), len(prp),
-                             sum(f.stat().st_size for f in prp),
-                             prp[0].name if prp else None, prp[-1].name if prp else None, json.dumps(j)))
+                             sum(size for _, size in prp),
+                             prp[0][0] if prp else None, prp[-1][0] if prp else None, json.dumps(j)))
         uuids = sorted({r[1] for r in rec_rows})   # recordings found again replace their rows; others stay
         for u in uuids:
             con.execute("DELETE FROM prp2_recordings WHERE system = ? AND uuid = ?", [system, u])
@@ -838,11 +1112,20 @@ def main():
     ap.add_argument("--force", action="store_true", help="re-parse files that are already in staging")
     ap.add_argument("--full", action="store_true", help="rebuild the whole database from all parsed files "
                                                          "(default: add only the files that are new)")
+    ap.add_argument("--from", dest="frm", default=None, help="only edge log files of this day or later (YYYY-MM-DD), "
+                                                             "by the date in their name; default: all")
+    ap.add_argument("--to", default=None, help="only edge log files of this day or earlier (YYYY-MM-DD)")
     ap.add_argument("--limit", type=int, default=0, help="debug: only run N tasks")
     ap.add_argument("--dry-run", action="store_true", help="only show what would be loaded")
     a = ap.parse_args()
 
     root = Path(a.root)
+    import datetime as dt
+    try:
+        frm = dt.date.fromisoformat(a.frm) if a.frm else None
+        to = dt.date.fromisoformat(a.to) if a.to else None
+    except ValueError:
+        ap.error("--from / --to must be dates: YYYY-MM-DD")
     if a.sql_only:
         dbs = [Path(a.db)] if a.db else [system_db(a.system)] if a.system else all_system_dbs()
         for i, db in enumerate(dbs):
@@ -865,7 +1148,10 @@ def main():
     system = detect_system(found, a.system)
     hosts = sorted({c.host for c in found.exports if c.host})
     be_repos = found.be_snapshots if "be" in only else []
-    if not system and a.fallback_system and (found.switch_logs or found.alerts or be_repos):
+    # the open system is a stand-in only for folders without edge logs: edge logs whose machine is unknown
+    # (a raw folder with no prisma-210-1051 in its path) must never land in whatever system happens to be open
+    edge_unknown = any(not c.host for c in found.exports)
+    if not system and a.fallback_system and not edge_unknown and (found.switch_logs or found.alerts or be_repos):
         system = str(a.fallback_system)
         print(f"system {system}: no edge export in this folder to read the system number from, so it is loaded "
               f"into the system that is open", flush=True)
@@ -875,18 +1161,39 @@ def main():
         progress("found", 0, f"System {system}", system=system)
     db = Path(a.db).resolve() if a.db else system_db(system or "unknown")
     staging = Path(a.staging) if a.staging else db.parent / "staging"
-    tasks, configs, manifest = plan(found, staging, only, a.switch_tz, system or "")   # no system: refused below
+    tasks, configs, manifest = plan(found, staging, only, a.switch_tz, system or "", frm, to)   # no system: refused below
+    if frm or to:
+        print(f"only edge log files dated {frm or '...'} to {to or '...'}", flush=True)
     if not manifest and not be_repos and not a.build_only:
         # nothing to load: stop here instead of rebuilding the whole database for nothing
-        sys.exit(f"ERROR: nothing to load in {root}. Looked in all sub-folders for edge exports (zip or "
-                 f"unzipped folders with prisma_logs/ and system_config/), switch PuTTY captures and BE "
-                 f"Elasticsearch snapshot folders (index.latest + indices/).")
+        seen = f" Found {len(found.skipped)} file(s) / folder(s) it doesn't know, e.g. " + ", ".join(
+            p.name for p in found.skipped[:5]) + "." if found.skipped else ""
+        dates = " (none dated in the --from / --to range)" if (frm or to) and found.exports else ""
+        sys.exit(f"ERROR: nothing familiar to load in {root}{dates}. Looked in all sub-folders for edge exports (zip "
+                 f"or unzipped folders with prisma_logs/ and system_config/), raw edge log folders (pz log files and "
+                 f"logs_from_<date>.zip archives), switch PuTTY captures and BE Elasticsearch snapshot folders "
+                 f"(index.latest + indices/).{seen}")
     if (manifest or be_repos) and not system:
-        sys.exit(f"ERROR: could not find the system number in {root} (no system_config/*_effective_params.yaml "
-                 f"in the Ana/Int exports); pass --system <number>")
+        # the Data tab asks the user for the number (pre-filled with what the logs themselves suggest) and runs
+        # the load again with --system
+        hint = suggest_system(found)
+        print("@need_system " + json.dumps({"suggested": hint[0] if hint else None,
+                                            "why": hint[1] if hint else None}), flush=True)
+        sys.exit(f"ERROR: could not find the system number in {root}: its edge logs have no "
+                 f"system_config/*_effective_params.yaml and no prisma-210-<n> / analyzer-210-<n> folder in their "
+                 f"path. Give the system number" + (f" (the logs mention {hint[1]})" if hint else "")
+                 + " (command line: --system <number>).")
     if not a.force:   # incremental: files parsed by an earlier run are reused
         before = len(tasks)
-        tasks = [t for t in tasks if not (staging / TABLE_OF[t["kind"]] / f"{t['id']}.parquet").exists()]
+        def parsed(t):
+            out = staging / TABLE_OF[t["kind"]] / f"{t['id']}.parquet"
+            try:
+                st = out.stat()
+            except OSError:
+                return False
+            # a raw folder's live log keeps growing: parsed again when its source changed after it was parsed
+            return t.get("mtime") is None or st.st_mtime >= t["mtime"]
+        tasks = [t for t in tasks if not parsed(t)]
         print(f"{before - len(tasks)} files already in staging (use --force to re-parse)", flush=True)
     if a.limit:
         tasks = tasks[-a.limit:]

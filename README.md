@@ -12,7 +12,7 @@ A log database plus a web UI for the Panda system. It covers all three layers in
 
 The database can hold several **systems**. A system is identified by the number at the end of its edge machine names: `prisma-210-1064` and `analyzer-210-1064` are system **1064**. A system's switch and BE logs belong to that system only.
 
-- **Start screen.** The app first asks for a system number and lists the systems in the database. It only opens for a number that has data, and everything you then see is that system's. Switch with the **System ▾** button in the header. A link or a refresh that already contains `#sys=1064` opens directly.
+- **Start screen.** The app first asks for a system number and lists the systems in the database. It only opens for a number that has data, and everything you then see is that system's. Switch by clicking the **System** button (the system number) in the header. A link or a refresh that already contains `#sys=1064` opens directly.
 - **One database per system:** `<db folder>/<system>/logs.duckdb`, with its parse cache in `<db folder>/<system>/staging/`. The db folder is `[database] folder` in `config.toml`: the network share `\\10.50.0.115\d\FCC\14.catalogger\DB`.
   - Opening a system reads only that system's database.
   - Several systems can be open at the same time, in different browser tabs.
@@ -226,6 +226,7 @@ python db/ingest/ingest.py --root "\\10.50.0.38\d\Sites\Panda\operations\2026-11
 | Found | Recognised by |
 |---|---|
 | Edge export (Ana / Int) | a zip or a folder holding `prisma_logs/` + `system_config/`, with any name, at any depth. Ana vs Int comes from the machine name in `system_config/<host>_effective_params.yaml` (analyzer-… / prisma-…). |
+| Raw edge log folder | a copy of an Ana / Int machine's own log folder (not an export): pz log files directly in it, by their names (`supervisor*.log`, `<service>_<version>...log`, `rabbit.log`, `preprocessor/`, ...), with the older days in daily rotation zips (`logs_from_<date>.zip`, `logs_from_<service>.<date>.zip`). Ana vs Int comes from the nearest folder name that says (`logs interrogator`, `logs analyzer`, `Ana`, `INT`), else from the services in it; the machine and system from a `prisma-210-1051` / `analyzer-210-1051` folder in the path (else `--system`). Everything under the folder belongs to that machine. |
 | Switch capture | a file that starts with a PuTTY header, with any name (`50.0.0.250`, `50.0.0.250.log`, ...). It may hold the live log (`show log messages`) and older rotated ones (`show log messages.0.gz`, `.1.gz`, ...). Besides the syslog lines, the output of `show system uptime` and `show chassis routing-engine` is read: boot time, reboot reason, switch clock. |
 | Pulse alerts | a `*alert*.csv` file |
 | Heatmap recordings | an `HM` folder (sub-folders with `*-info.json` + `*.prp2`) |
@@ -235,6 +236,10 @@ python db/ingest/ingest.py --root "\\10.50.0.38\d\Sites\Panda\operations\2026-11
 
 Notes on adding data:
 
+- **Raw edge log folders** (see the table) hold the same log several times: a folder copied into itself (`logs\` inside the log folder), a day both as a loose file and in its `logs_from_...zip`. Each file is read once, whichever copy or zip it is in: the newest copy of a live log, the largest of a dated one. Loading a later copy of the same machine's folder reads only the new days, and the live logs again if they grew. Old pz file names (`forwarder_11.36.10527.log.2026-01-27`, `collector11.36...`) get the same component names as new ones.
+- **`--from` / `--to` (YYYY-MM-DD)** limit a load to the edge log files of those days, by the date in the file name; a live log (no date in its name) is in when it was written to on or after `--from`. Leave them out to load everything. Useful to try a big raw folder (a year of logs) on a few days first.
+- **A raw folder that doesn't say its system** (no `prisma-210-<n>` folder in its path): the load stops and the Data tab asks for the system number, pre-filled with the one the logs themselves mention most (pz logs print their machine name), and runs the same load again with it. It never falls back to the system open in the app. Command line: `--system <n>`; the machine names are then taken from the logs too (`prisma-210-1058`).
+- **Nothing familiar** in the folder: the loader stops with an error that lists what it looked for and examples of what it found instead; the database is not touched.
 - **Only new files are read.** Files already parsed into the system's `staging/` are skipped (`--force` re-parses them).
 - **Only new files are added to the database** (`db/ingest/incremental.py`):
   - The new files' lines are appended to `events` with their corrected time, severity and noise flag, and the per-minute summaries are recomputed only for the machines and minutes they cover. The small summary tables are rebuilt.

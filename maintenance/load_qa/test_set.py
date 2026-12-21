@@ -147,16 +147,15 @@ def plan_tasks(root: Path) -> tuple[list, list, list]:
         host = c.host or ingest.EDGE_SOURCES[c.folder][1]
         for member, size in c.members():
             kind, comp, opts = ingest.classify(member)
-            label = f"{rel(c.path)}!{member}" if c.is_zip else rel(c.path / member)
+            zp, inner, path = c.locate(member)
+            label = f"{rel(zp)}!{inner}" if zp else rel(path)
             if kind == "skip":
                 if comp not in SKIP_OK and not member.lower().endswith(NOT_LOGS):
                     unrecognised.append({"file": label, "detail": f"not recognised by the loader ({comp})"})
                 continue
             if kind == "config":
                 continue
-            tasks.append({"label": label, "zip": str(c.path) if c.is_zip else None,
-                          "member": c.zip_name(member) if c.is_zip else None,
-                          "path": None if c.is_zip else str(c.path / member), "kind": kind, "component": comp,
+            tasks.append({"label": label, "zip": zp, "member": inner, "path": path, "kind": kind, "component": comp,
                           "opts": opts, "source": c.source, "host": host, "size": size})
     for p in found.switch_logs:
         tasks.append({"label": rel(p), "path": str(p), "kind": "juniper", "component": "junos", "opts": {},

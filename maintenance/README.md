@@ -75,7 +75,8 @@ The coverage check warns about a parser in `parsers.PARSERS`, or a BE pattern, t
 **Known gaps** (the current behaviour, locked in by the fixtures):
 
 - The nginx access parser stores a referer of `-` as the text "-" instead of NULL. Fixing it means changing the expected output with `--update access`.
-- `logs_from_<date>.zip` (pz daily rotation archives: flat log files, no `prisma_logs/` folder) are not a layout the loader reads; they show as `unrecognised` in the shared test set.
 - The diagnosing agent can't open files on the network share (Claude Code blocks `\\server\...` paths in a non-interactive run), so it works from the samples in the report.
+
+Fixed 2026-12-13 (issue #2): raw edge log folders load, including the `logs_from_<date>.zip` rotation archives (the Hippo files in the shared test set), and old pz file names get the right component (golden case `edge_classify`).
 
 Fixed 2026-12-02: the nginx error log and the UTF-16 w32tm log now parse (golden cases `nginx_error`, `w32tm`), and an export zipped with its folder around it (`Ana-extracted_logs_X/prisma_logs/...`) loads (`zip_layout`).

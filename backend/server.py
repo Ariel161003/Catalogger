@@ -104,14 +104,16 @@ def settings_of(system, info=None) -> dict:
 
 
 def important_sql(q, system, db):
-    """"Important logs only" (important=1): the edge services in important_services.toml; None when off."""
-    return important.sql(db, system) if q.get("important") == "1" else None
+    """"Hide noise" (important=1): the edge services picked in its list (default: important_services.toml,
+    changed by svc_add / svc_drop); None when off."""
+    return important.sql(db, system, important.parse_sel(q)) if q.get("important") == "1" else None
 
 
 def api_important(q):
-    """Which edge services the "Important logs only" button keeps, per machine (and listed ones not found)."""
+    """Every edge service per machine, which ones are shown by default (important_services.toml) and with the
+    user's selection, and listed ones not found: the "Hide noise" list."""
     system, db = sys_db(q)
-    r = important.resolve(db, system)
+    r = important.resolve(db, system, important.parse_sel(q))
     return {"hosts": r["hosts"], "hide_tags": important.hidden_tags(), "file": important.PATH.name}
 
 
@@ -120,6 +122,23 @@ def data_range(system):
     r = db.query("SELECT min(minute), max(minute) + INTERVAL 1 MINUTE FROM activity_minute WHERE system = ?",
                  [system])["rows"][0]
     return parse_ts(r[0]), parse_ts(r[1])
+
+
+def api_shown_range(q):
+    """First and last minute of the data the UI shows: with "Hide noise" on (important=1), known noise and the
+    services left out of its list don't count. What the Reset button and the "of data" quick ranges span."""
+    system, db = sys_db(q)
+    shown = sysconfig.layers(settings_of(system))
+    where = [f"system = ?", f"layer IN ({', '.join('?' * len(shown))})"]
+    if q.get("important") == "1":
+        where += ["NOT noise", important_sql(q, system, db)]
+    r = db.query(f"""SELECT min(minute), max(minute) + INTERVAL 1 MINUTE FROM activity_minute
+                     WHERE {' AND '.join(where)}""", [system, *shown])["rows"][0]
+    if r[0] is None:                       # nothing left to show: fall back to all the data
+        lo, hi = data_range(system)
+    else:
+        lo, hi = parse_ts(r[0]), parse_ts(r[1])
+    return {"from": fmt(lo), "to": fmt(hi), "filtered": q.get("important") == "1"}
 
 
 def api_systems(q):
@@ -267,6 +286,7 @@ def api_critical(q):
     shown = sysconfig.layers(settings_of(system))
     w.add(f"layer IN ({', '.join('?' * len(shown))})", *shown)
     imp = important_sql(q, system, db)
+    sel = important.parse_sel(q)
     if imp:
         w.add(imp)
         bit_sql += f" AND {imp}"
@@ -278,7 +298,7 @@ def api_critical(q):
                min(minute) AS first_seen, max(minute) AS last_seen
         FROM activity_minute {w.sql} GROUP BY ALL
         ORDER BY critical DESC, errors DESC, warnings DESC""", w.args)
-    _add_card_errors(db, system, start, end, nodes, shown, imp)
+    _add_card_errors(db, system, start, end, nodes, shown, imp, sel)
 
     # every known host, and whether it logged anything in the window
     hosts = db.records("""
@@ -303,7 +323,7 @@ def api_critical(q):
             "nodes": nodes, "hosts": hosts, "silent": silent}
 
 
-def _add_card_errors(db, system, start, end, nodes, shown, imp):
+def _add_card_errors(db, system, start, end, nodes, shown, imp, sel=important.NO_SEL):
     """The interrogator card's "non fatal error: LR COMMUNICATION ERROR" lines are logged below ERROR level, so
     activity_minute leaves them out, but the Edge timeline shows them (hardware markers): count them as
     errors on the map too, so a component on the timeline has a chip."""
@@ -315,7 +335,7 @@ def _add_card_errors(db, system, start, end, nodes, shown, imp):
           AND minute <= ? GROUP BY ALL""", [system, start, end])
     by = {(n["host"], n["component"]): n for n in nodes if n["layer"] == "edge"}
     for r in rows:
-        if imp and not important.is_important(r["host"], r["component"]):
+        if imp and not important.is_important(r["host"], r["component"], sel):
             continue
         n = by.get((r["host"], r["component"]))
         if n is None:
@@ -349,7 +369,8 @@ def api_critical_timeline(q):
     start, end = _crit_window(q, system)
     r = rca.timeline(db, system, start, end, min_sev="WARNING" if q.get("warnings") == "1" else "ERROR",
                      hide_noise=q.get("hide_noise", "1") != "0", no_bit=q.get("ignore_bit") == "1",
-                     imp_sql=important_sql(q, system, db), layers=rca.TIMELINE_LAYERS)
+                     imp_sql=important_sql(q, system, db), layers=rca.TIMELINE_LAYERS,
+                     sel=important.parse_sel(q))
     return rca.jsonable(dict(r, **{"from": fmt(start), "to": fmt(end)}))
 
 
@@ -374,13 +395,15 @@ def api_report(q):
     start, end = parse_ts(q.get("from")) or lo, parse_ts(q.get("to")) or hi
     if start >= end:
         raise BadParam("'from' must be before 'to'")
-    # the report's Edge part always covers the important services only (important_services.toml); the
-    # "Important logs only" box adds the switch filter (hidden tags such as failed SSH logins)
+    # the report's Edge part always covers the services picked in the "Hide noise" list (default:
+    # important_services.toml); the "Hide noise" button adds the switch filter (hidden tags such as failed SSH logins)
     imp = q.get("important") == "1"
-    extra = important.edge_sql(db, system) + (f" AND {important.tag_sql()}" if imp else "")
+    sel = important.parse_sel(q)
+    extra = important.edge_sql(db, system, sel) + (f" AND {important.tag_sql()}" if imp else "")
     r = report.build(db, system, start, end, ignore_bit=q.get("ignore_bit") == "1",
                      layers=tuple(sysconfig.layers(settings_of(system))), extra_sql=extra,
-                     drop=frozenset(important.hidden(db, system)), ev_sql=important.tag_sql() if imp else None)
+                     drop=frozenset(important.hidden(db, system, sel)), ev_sql=important.tag_sql() if imp else None,
+                     sel=sel)
     return {**r, "important": imp}
 
 
@@ -499,6 +522,12 @@ class IngestJob:
                 pr["at"] = time.time()
                 self.state["progress"] = pr
                 return
+            if line.startswith("@need_system "):         # the folder doesn't say its system: the page asks for it
+                try:
+                    self.state["need_system"] = json.loads(line[len("@need_system "):]) or {}
+                except ValueError:
+                    self.state["need_system"] = {}
+                return
             if line.startswith("ERROR:"):
                 self.state["error"] = line[len("ERROR:"):].strip()
             self.state["log"].append(line)
@@ -516,6 +545,10 @@ class IngestJob:
             raise BadParam("give the folder that holds Ana / Int / SW-logs / BE logs")
         if mode != "sql" and not Path(root).exists():
             raise BadParam(f"folder not reachable from the server: {root}")
+        # the system number the user typed for a folder whose logs don't say it (asked after @need_system)
+        given = str(body.get("load_system") or "").strip()
+        if given and not re.fullmatch(r"\d{1,9}", given):
+            raise BadParam("the system number must be digits, e.g. 1058")
         with self.lock:
             if self.state["running"]:
                 raise BadParam("an ingest is already running")
@@ -527,6 +560,8 @@ class IngestJob:
         # a folder with only switch logs has nothing to read the system number from: it goes to the open system
         fb = str(body.get("system") or "").strip()
         self.state["fallback"] = fb if re.fullmatch(r"[\w-]{1,32}", fb) else None
+        self.state["load_system"] = given or None
+        self.state["args"]["load_system"] = given or None
         # full = rebuild the whole database (asked for, or implied by re-parsing everything); otherwise only
         # the new files are added
         full = bool(body.get("full")) or bool(body.get("force"))
@@ -548,6 +583,8 @@ class IngestJob:
         ok = False
         try:
             common = ["--root", root, "--only", only] if root else []
+            if common and self.state.get("load_system"):
+                common += ["--system", self.state["load_system"]]
             if common and self.state.get("fallback"):
                 common += ["--fallback-system", self.state["fallback"]]
             if mode == "full":
@@ -593,7 +630,7 @@ def fmt(v):
 
 GET_ROUTES = {"/api/systems": api_systems, "/api/meta": api_meta, "/api/timeline": api_timeline, "/api/critical": api_critical,
               "/api/critical_timeline": api_critical_timeline, "/api/rca": api_rca,
-              "/api/report": api_report, "/api/bit_status": api_bit_status, "/api/switch_boots": api_switch_boots, "/api/important": api_important,
+              "/api/report": api_report, "/api/bit_status": api_bit_status, "/api/switch_boots": api_switch_boots, "/api/important": api_important, "/api/shown_range": api_shown_range,
               "/api/events": api_events, "/api/context": api_context, "/api/catalog": api_catalog,
               "/api/ingest": lambda q: JOB.status()}
 

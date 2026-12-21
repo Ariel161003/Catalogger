@@ -96,6 +96,30 @@ nav.tabs button:hover { background: var(--surface-2); }
 nav.tabs button.active { background: var(--accent); color: var(--accent-ink); }
 .range { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
 .range label { color: var(--muted); font-size: 12px; }
+button.btn.home-btn { display: inline-flex; align-items: center; gap: 7px; font-size: 15px; font-weight: 600; padding: 7px 16px; border-radius: 8px; }
+button.btn.home-btn:hover { border-color: var(--accent); color: var(--accent); }
+button.btn.zoom-btn { font-size: 15px; font-weight: 600; padding: 7px 14px; border-radius: 8px; }
+button.btn.zoom-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ---------- "Hide noise" toggle + its service list */
+.hn { display: inline-flex; align-items: center; gap: 2px; }
+.hn .check { margin: 0; }
+.hn-open { border: 1px solid var(--border); background: var(--surface); border-radius: 6px; padding: 1px 7px; cursor: pointer; line-height: 1.4; }
+.hn-open:hover { border-color: var(--accent); }
+.hn.custom .hn-open { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+.hn-pop { position: fixed; z-index: 40; width: min(440px, calc(100vw - 16px)); max-height: min(70vh, 640px); display: flex; flex-direction: column;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 10px 30px rgba(0, 0, 0, .18); }
+.hn-pop[hidden] { display: none; }
+.hn-head { padding: 10px 14px 8px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px; }
+.hn-list { overflow: auto; padding: 6px 14px; }
+.hn-host { padding: 8px 0; border-bottom: 1px dashed var(--border); }
+.hn-host:last-child { border-bottom: 0; }
+.hn-hname { display: flex; align-items: baseline; gap: 6px; margin-bottom: 4px; }
+.hn-quick { margin-left: auto; font-size: 12px; }
+.hn-svc { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.hn-star { color: var(--accent); }
+.hn-missing { margin-top: 4px; }
+.hn-foot { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--border); }
 .range input { width: 190px; }
 
 /* ---------- controls */
@@ -343,6 +367,10 @@ body.picking header.top, body.picking main { display: none; }
 .pdone { font-weight: 600; }
 .pdone.ok { color: var(--good-ink); }
 .pdone.bad { color: var(--sev-critical); white-space: pre-wrap; }
+.needsys { margin: 10px 0; padding: 12px 14px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--page); }
+.needsys .sub { margin: 4px 0 8px; }
+.needsys .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.needsys input { font: inherit; padding: 3px 6px; }
 details.loadlog { margin-top: 6px; }
 details.loadlog summary { cursor: pointer; }
 
@@ -357,8 +385,9 @@ details.fold > summary h2 { margin: 0; }
 details.fold .fold-body { padding: 0 16px 14px; }
 
 /* ---------- context drawer */
-#drawer { position: fixed; right: 0; top: 0; bottom: 0; width: min(900px, 100vw); background: var(--surface);
-  border-left: 1px solid var(--border); box-shadow: -8px 0 24px rgba(0,0,0,.15); z-index: 40;
+/* opens below the header, so From / To, Zoom out and Reset stay usable; --header-h is set by app.js */
+#drawer { position: fixed; right: 0; top: var(--header-h, 0px); bottom: 0; width: min(900px, 100vw); background: var(--surface);
+  border-left: 1px solid var(--border); border-top: 1px solid var(--border); box-shadow: -8px 0 24px rgba(0,0,0,.15); z-index: 15;
   display: none; flex-direction: column; }
 #drawer.open { display: flex; }
 #drawer .dh { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; gap: 10px; align-items: center; }

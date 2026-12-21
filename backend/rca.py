@@ -495,14 +495,14 @@ def _decorate(lines):
 MACHINE_WIDE = {"cold_start", "amqp_down", "amqp_up"}   # important wherever they are logged (the supervisor)
 
 
-def _important(x) -> bool:
-    """A line of an important edge service (important_services.toml; a restart line is matched on the process
-    name it is about), or a machine-wide hard break."""
-    return x.get("cat") in MACHINE_WIDE or (x["layer"] == "edge" and important.is_important(x["host"], x["component"]))
+def _important(x, sel=important.NO_SEL) -> bool:
+    """A line of a shown edge service (the user's "Hide noise" list, default important_services.toml; a restart
+    line is matched on the process name it is about), or a machine-wide hard break."""
+    return x.get("cat") in MACHINE_WIDE or (x["layer"] == "edge" and important.is_important(x["host"], x["component"], sel))
 
 
 def timeline(db, system, start, end, *, min_sev="ERROR", hide_noise=True, no_bit=False, imp_sql=None,
-             layers=("network", "edge", "backend")) -> dict:
+             layers=("network", "edge", "backend"), sel=important.NO_SEL) -> dict:
     """Each line carries `important` (see _important): the UI lists those first. With imp_sql ("Important
     logs only"), only they are returned; the SQL filter is applied to the problem lines only, since restart
     lines and markers are logged by the supervisor and are matched on what they are about instead."""
@@ -529,7 +529,7 @@ def timeline(db, system, start, end, *, min_sev="ERROR", hide_noise=True, no_bit
         lines += _markers([r for r in marks if r["t1"] >= start], dt.timedelta(minutes=gap), _amqp_day_firsts(marks))
     lines = _decorate(lines)
     for x in lines:
-        x["important"] = _important(x)
+        x["important"] = _important(x, sel)
     if imp_sql:
         lines = [x for x in lines if x["important"]]
     total = len(lines)
