@@ -32,7 +32,7 @@ open_browser = true
 
 [database]
 # One database per system: <folder>/<system>/logs.duckdb (+ its parse cache in <folder>/<system>/staging).
-folder = '\\10.50.0.115\d\FCC\14.catalogger\DB'
+folder = '\\fcc-server1\d\FCC\14.catalogger\DB'
 
 [ingest]
 # The system number is read from each folder's edge zips (system_config/<host>_effective_params.yaml,
@@ -43,8 +43,9 @@ default_system = "1064"
 # Without a cap a rebuild of ~90M log lines took 87 GB.
 memory_share = 0.5
 
-# Pre-filled in the Data tab, and the default for db/ingest/ingest.py --root
-default_root = '\\10.50.0.38\d\Sites\Panda\operations\2026-11\2026-11-22'
+# Pre-filled in the Data tab, and the default for db/ingest/ingest.py --root.
+# Empty: the Data tab starts empty and ingest.py needs --root.
+default_root = ''
 
 [be]
 # BE logs come as the BE's Elasticsearch snapshot folder. Loading one starts a private Elasticsearch on this PC
@@ -60,4 +61,4 @@ heap_gb = 0
 [maintenance]
 # Shared test set for maintenance/load_qa: real log files the loader must be able to read.
 # Drop logs in any layout (edge zips, switch captures, loose log files). Empty = not checked.
-test_set = '\\10.50.0.115\d\FCC\14.catalogger\Test-set'
+test_set = '\\fcc-server1\d\FCC\14.catalogger\Test-set'

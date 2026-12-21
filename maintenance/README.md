@@ -16,7 +16,7 @@ Each tool that keeps Catalogger healthy has a folder here. If it has a Claude Co
    - every BE line format.
 
    The output is compared field by field with the expected results, so a loader code change that breaks a format fails the next run.
-2. **Shared test set** (network share `\\10.50.0.115\d\FCC\14.catalogger\Test-set`, set in `config.toml` `[maintenance] test_set`). Real log files, with no expected results. Anyone can drop files there.
+2. **Shared test set** (network share `\\fcc-server1\d\FCC\14.catalogger\Test-set`, set in `config.toml` `[maintenance] test_set`). Real log files, with no expected results. Anyone can drop files there.
    - **What you can drop:** anything a real load accepts (edge export zips or unzipped exports, switch PuTTY captures, whole site folders) plus loose log files. Loose files are tested as if they were in an export's `prisma_logs/`.
    - **When a file passes:** the loader recognises it, parses it without crashing, and parses at least 99% of its lines. A line it can't parse gets no timestamp, which is how a new or changed format shows up.
    - **Big files:** at most the first 200,000 lines of each file are read, in memory only (no database).
