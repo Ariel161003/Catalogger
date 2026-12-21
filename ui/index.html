@@ -15,7 +15,7 @@
       <img class="logo" src="prisma-logo.png" alt="Prisma" width="34" height="32">
       Catalogger
     </div>
-    <h1>Which system?</h1>
+    <h1>Choose system number</h1>
     <p class="sub">Enter the system number (the last part of the machine name, e.g. <b>1064</b> in prisma-210-1064) or its name.</p>
     <form id="pk-form" class="pk-form" autocomplete="off">
       <input id="pk-input" placeholder="System number or name" list="pk-list" aria-label="System number or name">
@@ -33,7 +33,7 @@
     <img class="logo" src="prisma-logo.png" alt="Prisma" width="25" height="24">
     Catalogger
   </div>
-  <button class="sys-btn" id="sys-btn" title="Switch to another system">System <b id="sys-num"></b> <span id="sys-name" class="sys-name"></span> <span aria-hidden="true">▾</span></button>
+  <button class="sys-btn" id="sys-btn" title="Switch to another system">System <b id="sys-num"></b> <span id="sys-name" class="sys-name"></span></button>
   <nav class="tabs" id="tabs">
     <button data-tab="timeline">Timeline</button>
     <button data-tab="critical">Critical events</button>
@@ -56,6 +56,11 @@
       <option value="1h">Last hour of data</option>
     </select>
   </div>
+  <button class="btn zoom-btn" id="tl-out" title="Zoom out: twice the current range">− Zoom out</button>
+  <button class="btn home-btn" id="tl-reset" title="Reset to the whole data range">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8"/><path d="M5 9.5V21h5v-6h4v6h5V9.5"/></svg>
+    Reset
+  </button>
 </header>
 
 <main>
@@ -82,12 +87,7 @@
               <option value="all">All log volume</option>
             </select></label>
           <label class="f"><span>Layer</span><select id="tl-layer" class="sel-layer"></select></label>
-          <label class="check" style="padding-bottom:6px" title="Switch PHCD_CULR messages and BE CoreDNS lookup timeouts"><input type="checkbox" id="tl-noise" checked> Hide known noise</label>
-          <label class="check imp-label" style="padding-bottom:6px"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
-          <div class="f"><span>&nbsp;</span><div class="row" style="gap:4px">
-            <button class="btn" id="tl-out" title="Zoom out">− Zoom out</button>
-            <button class="btn" id="tl-reset" title="Whole data range">Reset</button>
-          </div></div>
+          <div class="hn" style="padding-bottom:6px"><label class="check"><input type="checkbox" class="hn-toggle"> Hide noise</label><button type="button" class="hn-open" title="Choose which edge services to show">▾</button></div>
         </div>
       </div>
       <div class="legend" id="tl-legend"></div>
@@ -104,8 +104,7 @@
       </div>
       <div class="spacer"></div>
       <label class="check"><input type="checkbox" id="cr-warn"> Include warnings</label>
-      <label class="check" title="Switch PHCD_CULR messages and BE CoreDNS lookup timeouts"><input type="checkbox" id="cr-noise" checked> Hide known noise</label>
-      <label class="check imp-label"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+      <div class="hn"><label class="check"><input type="checkbox" class="hn-toggle"> Hide noise</label><button type="button" class="hn-open" title="Choose which edge services to show">▾</button></div>
       <label class="check" title="Leave out the built-in test processes (bit_status, bit_test, bit_system, *_bit) and supervisor's lines about them"><input type="checkbox" class="bit-toggle" id="cr-bit"> Ignore BIT checks</label>
     </div>
     <div id="cr-map" class="flowmap"></div>
@@ -121,7 +120,7 @@
       </div>
       <div class="spacer"></div>
       <label class="check" title="Leave out the built-in test processes (bit_status, bit_test, bit_system, *_bit) and supervisor's lines about them"><input type="checkbox" class="bit-toggle" id="rp-bit"> Ignore BIT checks</label>
-      <label class="check imp-label"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+      <div class="hn"><label class="check"><input type="checkbox" class="hn-toggle"> Hide noise</label><button type="button" class="hn-open" title="Choose which edge services to show">▾</button></div>
       <button class="btn" id="rp-expand" title="Open or close every finding">Expand all</button>
       <button class="btn" id="rp-copy" title="Copy the report as plain text, e.g. for a ticket or an email">Copy as text</button>
       <button class="btn" id="rp-export" title="Save the report as a standalone HTML file that opens in any browser, e.g. to attach to a ticket or an email">Export HTML</button>
@@ -140,8 +139,7 @@
         <label class="f"><span>Component</span><select id="ev-component" class="sel-component"></select></label>
         <label class="f"><span>Min severity</span><select id="ev-sev" class="sel-sev"></select></label>
         <label class="f"><span>Message contains</span><input id="ev-text" placeholder="e.g. timeout"></label>
-        <label class="check" style="padding-bottom:6px"><input type="checkbox" id="ev-noise" checked> Hide known noise</label>
-        <label class="check imp-label" style="padding-bottom:6px"><input type="checkbox" class="imp-toggle"> <span>Important logs only</span></label>
+        <div class="hn" style="padding-bottom:6px"><label class="check"><input type="checkbox" class="hn-toggle"> Hide noise</label><button type="button" class="hn-open" title="Choose which edge services to show">▾</button></div>
         <label class="f"><span>Order</span><select id="ev-order"><option value="asc">Oldest first</option><option value="desc">Newest first</option></select></label>
         <button class="btn" id="ev-go" title="Run the search again">Refresh</button>
       </div>
@@ -232,6 +230,20 @@ ORDER BY n DESC</textarea>
 </main>
 
 <div id="tip"></div>
+<!-- "Hide noise" service list: one popover shared by every tab's ▾ button -->
+<div id="hn-pop" class="hn-pop" hidden role="dialog" aria-label="Services to show">
+  <div class="hn-head">
+    <b>Services to show</b>
+    <span class="sub">With Hide noise on: these edge services, known noise left out, failed switch SSH logins left out. BE logs are not affected. ★ = default.</span>
+  </div>
+  <div id="hn-list" class="hn-list"></div>
+  <div class="hn-foot">
+    <button type="button" class="btn" id="hn-default" title="Back to the default list (important_services.toml)">Restore default</button>
+    <span class="spacer"></span>
+    <button type="button" class="btn primary" id="hn-done">Done</button>
+  </div>
+</div>
+
 <aside id="drawer" aria-label="Log context">
   <div class="dh"><b id="dr-title">Context</b><div class="spacer"></div><button class="btn" id="dr-close">Close</button></div>
   <div class="db" id="dr-body"></div>

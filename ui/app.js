@@ -12,7 +12,7 @@ const LAYER_COLOR = { network: "var(--layer-network)", edge: "var(--layer-edge)"
 const CAT_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
 const TL_ORIGIN = Date.UTC(2000, 0, 3);   // must match the server's time_bucket origin
 
-const S = { system: null, systems: [], meta: null, lo: null, hi: null, from: null, to: null, tab: "timeline", dirty: new Set(), catalog: null, qid: null, qparams: {} };
+const S = { system: null, systems: [], meta: null, lo: null, hi: null, vlo: null, vhi: null, rangeAsk: 0, from: null, to: null, tab: "timeline", dirty: new Set(), catalog: null, qid: null, qparams: {} };
 
 // ============================================================ API
 async function api(path, opts) {
@@ -24,8 +24,11 @@ async function api(path, opts) {
 }
 const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== "" && v != null && v !== false));
 // every request is for the system chosen on the start screen
-// ...and, with "Important logs only" on, only for the important edge services
-const get = (path, params = {}) => api(path + "?" + new URLSearchParams(clean({ system: S.system, important: S.important ? "1" : "", ...params })));
+// ...and, with "Hide noise" on, only for the edge services picked in its list (svc_add / svc_drop: the
+// changes to the default list; the report's Edge part follows the list even with the button off)
+const selParams = () => ({ svc_add: S.sel?.add?.length ? JSON.stringify(S.sel.add) : "",
+                           svc_drop: S.sel?.drop?.length ? JSON.stringify(S.sel.drop) : "" });
+const get = (path, params = {}) => api(path + "?" + new URLSearchParams(clean({ system: S.system, important: S.important ? "1" : "", ...selParams(), ...params })));
 const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ system: S.system, ...body }) });
 const showErr = (el, e) => { el.innerHTML = `<div class="err">${esc(e.message || e)}</div>`; };
 const busy = (el, text = "Loading…") => { el.innerHTML = `<div class="busy">${esc(text)}</div>`; };
@@ -161,7 +164,7 @@ async function renderTimeline() {
     const res = await get("/api/timeline", {
       ...rangeParams(), group: $("#tl-group").value, layer: $("#tl-layer").value,
       min_sev: metric === "problems" ? "WARNING" : metric === "errors" ? "ERROR" : "", buckets,
-      hide_noise: $("#tl-noise").checked ? "1" : "0",
+      hide_noise: S.important ? "1" : "0",
     });
     if (seq !== TL.seq) return;              // a newer request is on its way
     TL.res = res; TL.bit = null; TL.bitLoading = !!bitP;
@@ -365,7 +368,7 @@ async function renderCritical() {
   let r;
   try {
     r = await get("/api/critical", { ...rangeParams(), ignore_bit: S.ignoreBit ? "1" : "0",
-      warnings: $("#cr-warn").checked ? "1" : "0", hide_noise: $("#cr-noise").checked ? "1" : "0" });
+      warnings: $("#cr-warn").checked ? "1" : "0", hide_noise: S.important ? "1" : "0" });
   } catch (e) { if (seq === CR.seq) showErr(map, e); return; }
   if (seq !== CR.seq) return;
   CR.res = r;
@@ -405,7 +408,7 @@ async function renderCriticalTimeline() {
   CT.open = null;
   try {
     CT.res = await get("/api/critical_timeline", { ...rangeParams(), ignore_bit: S.ignoreBit ? "1" : "0",
-      warnings: $("#cr-warn").checked ? "1" : "0", hide_noise: $("#cr-noise").checked ? "1" : "0" });
+      warnings: $("#cr-warn").checked ? "1" : "0", hide_noise: S.important ? "1" : "0" });
   } catch (e) { if (seq === CT.seq) showErr(el, e); return; }
   if (seq === CT.seq) drawCriticalTimeline();
 }
@@ -446,7 +449,7 @@ function drawCriticalTimeline() {
   };
   const sel = CR.sel, selLabel = sel ? (sel.component ? `${sel.host} / ${sel.component}` : sel.host || MAP_LABEL[sel.layer]) : "";
   const imp = lines.filter(([x]) => x.important), rest = lines.filter(([x]) => !x.important);
-  const html = part(imp, "★ Important services", "data path fiber → alert, Int broker and recorder, cold starts and AMQP availability") +
+  const html = part(imp, "★ Important services", (S.sel?.add?.length || S.sel?.drop?.length ? "the services picked under Hide noise" : "data path fiber → alert, Int broker and recorder") + ", cold starts and AMQP availability") +
     part(rest, "Other edge services", "supervisor, BIT, Telegraf, OTDR, mongod, …");
   el.innerHTML = `<div class="row" style="margin-bottom:6px;align-items:baseline">
       <h2 style="margin:0">Edge timeline</h2>
@@ -479,7 +482,7 @@ async function loadRca(x) {
   let d;
   try {
     d = await get("/api/rca", { layer: x.layer, host: x.host, component: x.component, t: x.t0, kind: x.kind,
-      tpl: x.kind === "problem" ? x.tpl : "", ignore_bit: S.ignoreBit ? "1" : "0", hide_noise: $("#cr-noise").checked ? "1" : "0" });
+      tpl: x.kind === "problem" ? x.tpl : "", ignore_bit: S.ignoreBit ? "1" : "0", hide_noise: S.important ? "1" : "0" });
   } catch (e) { if (seq === CT.dseq) showErr(el, e); return; }
   if (seq !== CT.dseq || !$("#ct-rca")) return;
   CT.drill = d;
@@ -630,7 +633,7 @@ async function renderReport() {
 
 function drawReport() {
   const r = RP.res, t = r.totals, v = VERDICT[r.verdict];
-  $("#rp-sub").textContent = `${r.from.slice(0, 16)} → ${r.to.slice(0, 16)} UTC (${r.duration}): the From – To range at the top of the page. Zoom the timeline to change it. Edge: ★ important services only.${r.important ? " Switches: failed SSH logins left out." : ""}`;
+  $("#rp-sub").textContent = `${r.from.slice(0, 16)} → ${r.to.slice(0, 16)} UTC (${r.duration}): the From – To range at the top of the page. Zoom the timeline to change it. Edge: ★ the services picked under Hide noise only.${r.important ? " Switches: failed SSH logins left out." : ""}`;
   const byLevel = (lv) => r.findings.filter((f) => f.level === lv);
   const nCrit = byLevel("critical").length, nWarn = byLevel("warning").length;
 
@@ -711,7 +714,7 @@ function bitSection(r) {
 const fmtDurMin = (m) => T.dur(m * T.MIN);
 
 const SEC_TITLE = { edge: "Edge", network: "Switches", backend: "BE" };
-const SEC_SUB = { edge: "★ important services: the data path fiber → alert, the Int broker and recorder (important_services.toml)",
+const SEC_SUB = { edge: "★ the services picked under Hide noise (default: the data path fiber → alert, the Int broker and recorder; important_services.toml)",
   network: "Juniper switches", backend: "BE Kubernetes cluster" };
 // one layer of the report: how many critical / error lines, per service, the critical findings, the messages
 function layerSection(lay, s, crit) {
@@ -943,7 +946,7 @@ async function exportReport() {
 
     const snap = await timelineSnapshot();
     const name = S.systems.find((x) => String(x.system) === String(S.system))?.settings?.name || "";
-    const opts = [r.ignore_bit && "BIT checks left out", r.important && "important edge services only"].filter(Boolean).join(" · ");
+    const opts = [r.ignore_bit && "BIT checks left out", r.important && "Hide noise on (picked edge services only)"].filter(Boolean).join(" · ");
     const title = `Catalogger report: system ${r.system}${name ? ` (${name})` : ""}`;
     const html = `<!doctype html>
 <html lang="en" data-theme="dark">
@@ -1008,7 +1011,7 @@ async function loadEvents(more) {
   const params = {
     ...rangeParams(), layer: $("#ev-layer").value, host: $("#ev-host").value, component: $("#ev-component").value,
     min_sev: $("#ev-sev").value, text: $("#ev-text").value, order: $("#ev-order").value, limit: 300, offset: EV.offset,
-    hide_noise: $("#ev-noise").checked ? "1" : "0",
+    hide_noise: S.important ? "1" : "0",
   };
   const seq = (EV.seq = (EV.seq || 0) + 1);   // filters can change faster than queries return: keep the latest
   let r;
@@ -1287,6 +1290,29 @@ async function pollIngest() {
     <details class="loadlog" ${wasOpen || (!s.running && !s.ok) ? "open" : ""}><summary class="sub">Show the load log (${fmtN(s.log.length)} lines)</summary>
       <pre class="log" style="max-height:320px;overflow:auto">${esc(s.log.join("\n"))}</pre></details>`;
   const pre = $("pre.log", el); pre.scrollTop = pre.scrollHeight;
+  // the folder's logs don't say which system they are: ask, then run the same load again with that number
+  if (!s.running && !s.ok && s.need_system && s.args?.root) {
+    const ns = s.need_system, box = document.createElement("div");
+    box.className = "needsys";
+    box.innerHTML = `<b>Which system is this?</b>
+      <div class="sub">The logs in this folder don't say which system they belong to: no exported machine settings and no
+      <code>prisma-210-&lt;n&gt;</code> / <code>analyzer-210-&lt;n&gt;</code> folder in the path.
+      ${ns.suggested ? `The logs themselves mention ${esc(ns.why || "")}, so the number below is a suggestion: check it.` : "Type the system number of these machines."}</div>
+      <div class="row"><label>System number <input id="ns-num" inputmode="numeric" pattern="[0-9]*" size="8" value="${esc(ns.suggested || "")}"></label>
+      <button id="ns-go" class="btn primary">Load as this system</button><span id="ns-err" class="err"></span></div>`;
+    el.prepend(box);
+    const go = async () => {
+      const n = $("#ns-num").value.trim();
+      if (!/^\d{1,9}$/.test(n)) { $("#ns-err").textContent = "Digits only, e.g. 1058"; return; }
+      try {
+        await post("/api/ingest", { mode: s.args.mode, root: s.args.root, only: s.args.only, full: s.args.full, load_system: n });
+        S.ingestWasRunning = true;
+        pollIngest();
+      } catch (e) { $("#ns-err").textContent = e.message || e; }
+    };
+    $("#ns-go").onclick = go;
+    $("#ns-num").onkeydown = (e) => { if (e.key === "Enter") go(); };
+  }
   $("#in-go").disabled = $("#in-sql").disabled = s.running;
   if (s.running) pollTimer = setTimeout(pollIngest, 1000);
   else if (S.ingestWasRunning) { S.ingestWasRunning = false; if (s.ok) await reloadMeta(); }
@@ -1381,36 +1407,141 @@ async function launch(system, { keepRange = false } = {}) {
   initSelects();
   if (S.meta.ingest_default_root && !$("#in-root").value) $("#in-root").value = S.meta.ingest_default_root;
   showSystemName();
-  describeImportant();
+  closeServiceList();
+  loadSel(); S.services = null;
+  S.vlo = S.vhi = null;
+  await loadServices();
+  loadShownRange();
   await loadBoots();
   document.body.classList.remove("picking");
   setRange(S.from, S.to, { render: false });
   showTab(S.tab);
 }
 
-// "Important logs only": one setting, shown as a checkbox next to "Hide known noise" in each tab
-// (and next to "Ignore BIT checks" in the report); ticking any of them ticks them all
+// "Hide noise": one setting for every tab (ticking any box ticks them all), remembered in this browser.
+// On: known noise left out, failed switch SSH logins left out, and on the edge only the services picked in
+// its ▾ list. The list starts as important_services.toml; the user's changes to it (S.sel: "host|component"
+// pairs added / dropped) are remembered per system.
 function setImportant(on, { render = true } = {}) {
   S.important = !!on;
-  $$(".imp-toggle").forEach((cb) => { cb.checked = S.important; });
-  try { localStorage.setItem("important", S.important ? "1" : "0"); } catch { /* not remembered */ }
-  if (!render) return;
+  $$(".hn-toggle").forEach((cb) => { cb.checked = S.important; });
+  try { localStorage.setItem("hideNoise", S.important ? "1" : "0"); } catch { /* not remembered */ }
+  if (render) refilter();
+}
+function refilter() {
   ["timeline", "critical", "report", "events"].forEach((t) => S.dirty.add(t));
+  loadShownRange();
   renderTab();
 }
 
-// the checkboxes' tooltip lists what the filter keeps on the open system
-async function describeImportant() {
-  let title;
+// the span of the data actually shown (with Hide noise on: noise and left-out services don't count):
+// what Reset and the "… of data" quick ranges cover. Until it arrives, all the data.
+async function loadShownRange() {
+  const ask = ++S.rangeAsk;
   try {
-    const r = await get("/api/important");
-    title = "Show only these edge services (BE logs are not affected):\n\n" + r.hosts.map((h) =>
-      `${h.host}${h.machine ? ` (${h.machine})` : " (unknown machine: all services)"}\n  ${h.shown.join(", ") || "none"}` +
-      (h.missing.length ? `\n  not found on this system: ${h.missing.join(", ")}` : "")).join("\n\n") +
-      (r.hide_tags?.length ? `\n\nSwitches: everything but ${r.hide_tags.join(", ")}` : "") +
-      `\n\nEdit the lists in backend/${r.file}.`;
-  } catch (e) { title = `Important logs only: ${e.message}`; }
-  $$(".imp-label").forEach((l) => { l.title = title; });
+    const r = await get("/api/shown_range");
+    if (ask !== S.rangeAsk) return;               // an older answer: the filter changed again since
+    S.vlo = Math.max(S.lo, T.parse(r.from)); S.vhi = Math.min(S.hi, T.parse(r.to));
+  } catch { S.vlo = S.lo; S.vhi = S.hi; }
+  $("#tl-reset").title = S.important ? "Reset to the range of the data shown (Hide noise on)" : "Reset to the whole data range";
+}
+const shownLo = () => S.vlo ?? S.lo, shownHi = () => S.vhi ?? S.hi;
+
+const selKey = () => `svcSel:${S.system}`;
+function loadSel() {
+  try { S.sel = JSON.parse(localStorage.getItem(selKey())) || null; } catch { S.sel = null; }
+  if (!S.sel || !Array.isArray(S.sel.add) || !Array.isArray(S.sel.drop)) S.sel = { add: [], drop: [] };
+}
+function saveSel() {
+  try {
+    if (S.sel.add.length || S.sel.drop.length) localStorage.setItem(selKey(), JSON.stringify(S.sel));
+    else localStorage.removeItem(selKey());
+  } catch { /* private window: not remembered */ }
+}
+
+// the service list of the open system: every edge service per machine, ★ for the defaults
+async function loadServices() {
+  try { S.services = await get("/api/important"); } catch (e) { S.services = { error: e.message }; }
+  describeImportant();
+}
+function describeImportant() {
+  const r = S.services;
+  const n = r?.hosts ? r.hosts.reduce((a, h) => a + h.shown.length, 0) : 0;
+  const changed = S.sel && (S.sel.add.length || S.sel.drop.length);
+  const title = r?.error ? `Hide noise: ${r.error}` :
+    `Hide known noise, failed switch SSH logins, and every edge service but the ${n} picked in the ▾ list` +
+    `${changed ? " (changed from the default)" : " (the default list)"}. BE logs are not affected.`;
+  $$(".hn").forEach((el) => { el.title = title; el.classList.toggle("custom", !!changed); });
+}
+
+function drawServiceList() {
+  const r = S.services, box = $("#hn-list");
+  if (!r) return busy(box);
+  if (r.error) return showErr(box, r.error);
+  if (!r.hosts.length) { box.innerHTML = `<div class="sub">No edge services on this system.</div>`; return; }
+  box.innerHTML = r.hosts.map((h) => `
+    <div class="hn-host">
+      <div class="hn-hname"><b>${esc(h.machine || "Unknown machine")}</b> <span class="sub">${esc(h.host)}</span>
+        <span class="hn-quick"><a href="#" data-host="${esc(h.host)}" data-all="1">all</a> · <a href="#" data-host="${esc(h.host)}" data-all="0">none</a></span></div>
+      ${h.all.map((c) => `<label class="check hn-svc"><input type="checkbox" data-host="${esc(h.host)}" data-comp="${esc(c)}"${h.shown.includes(c) ? " checked" : ""}>
+        ${esc(c)}${h.default.includes(c) ? ' <span class="hn-star" title="In the default list">★</span>' : ""}</label>`).join("")}
+      ${h.missing.length ? `<div class="sub hn-missing">Not on this system: ${esc(h.missing.join(", "))}</div>` : ""}
+    </div>`).join("");
+}
+
+// a box in the list was changed: record it as a change from the default list
+function pickService(host, comp, on) {
+  const h = S.services.hosts.find((x) => x.host === host), key = `${host}|${comp}`;
+  const isDefault = h.default.includes(comp);
+  S.sel.add = S.sel.add.filter((k) => k !== key);
+  S.sel.drop = S.sel.drop.filter((k) => k !== key);
+  if (on && !isDefault) S.sel.add.push(key);
+  if (!on && isDefault) S.sel.drop.push(key);
+  if (on) { if (!h.shown.includes(comp)) h.shown.push(comp); } else h.shown = h.shown.filter((c) => c !== comp);
+}
+
+let hnTimer;
+function selChanged() {
+  saveSel(); describeImportant();
+  // picking services means "show me these": turn the filter on
+  clearTimeout(hnTimer);
+  hnTimer = setTimeout(() => (S.important ? refilter() : setImportant(true)), 400);
+}
+
+function openServiceList(btn) {
+  const pop = $("#hn-pop");
+  if (!pop.hidden && pop.dataset.for === btn.dataset.id) return closeServiceList();
+  pop.dataset.for = btn.dataset.id;
+  drawServiceList();
+  pop.hidden = false;
+  const b = btn.getBoundingClientRect(), w = pop.offsetWidth;
+  pop.style.top = `${b.bottom + 6}px`;
+  pop.style.left = `${Math.max(8, Math.min(b.right - w, innerWidth - w - 8))}px`;
+}
+function closeServiceList() { $("#hn-pop").hidden = true; }
+
+function bindServiceList() {
+  $$(".hn-open").forEach((b, i) => { b.dataset.id = String(i); b.onclick = (e) => { e.stopPropagation(); openServiceList(b); }; });
+  $$(".hn-toggle").forEach((cb) => { cb.onchange = () => setImportant(cb.checked); });
+  const pop = $("#hn-pop");
+  pop.onclick = (e) => e.stopPropagation();
+  $("#hn-list").onchange = (e) => {
+    const cb = e.target.closest("input[data-comp]");
+    if (cb) { pickService(cb.dataset.host, cb.dataset.comp, cb.checked); selChanged(); }
+  };
+  $("#hn-list").onclick = (e) => {
+    const a = e.target.closest("a[data-all]");
+    if (!a) return;
+    e.preventDefault();
+    const h = S.services.hosts.find((x) => x.host === a.dataset.host);
+    h.all.forEach((c) => pickService(h.host, c, a.dataset.all === "1"));
+    drawServiceList(); selChanged();
+  };
+  $("#hn-default").onclick = () => { S.sel = { add: [], drop: [] }; saveSel(); loadServices().then(drawServiceList); selChanged(); };
+  $("#hn-done").onclick = closeServiceList;
+  document.addEventListener("click", () => { if (!pop.hidden) closeServiceList(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeServiceList(); });
+  window.addEventListener("resize", closeServiceList);
 }
 
 function showSystemName() {
@@ -1448,10 +1579,11 @@ function bindControls() {
   $("#pk-cards").onclick = (e) => { const c = e.target.closest(".pk-card"); if (c) choose(c.dataset.sys); };
   $("#sys-btn").onclick = () => showPicker();
   $("#ss-form").onsubmit = saveSettings;
-  let impSaved = false;
-  try { impSaved = localStorage.getItem("important") === "1"; } catch { /* private window */ }
-  setImportant(impSaved, { render: false });
-  $$(".imp-toggle").forEach((cb) => { cb.onchange = () => setImportant(cb.checked); });
+  // "Hide noise": on unless this browser turned it off
+  let hnSaved = true;
+  try { hnSaved = localStorage.getItem("hideNoise") !== "0"; } catch { /* private window */ }
+  setImportant(hnSaved, { render: false });
+  bindServiceList();
   $("#ss-auto").onclick = () => saveSettings(null, { auto: true });
   for (const id of ["#ss-switch", "#ss-be"]) $(id).addEventListener("change", (e) => { e.target.dataset.touched = "1"; $(`${id}-auto`).hidden = true; });
   $("#sql-text").addEventListener("input", (e) => { e.target.dataset.edited = "1"; });
@@ -1460,19 +1592,19 @@ function bindControls() {
   $("#g-from").onchange = onRangeInput; $("#g-to").onchange = onRangeInput;
   $("#g-preset").onchange = (e) => {
     const v = e.target.value; e.target.value = "";
-    const span = { all: S.hi - S.lo, "7d": 7 * T.DAY, "1d": T.DAY, "6h": 6 * T.HOUR, "1h": T.HOUR }[v];
-    if (span) setRange(Math.max(S.lo, S.hi - span), S.hi);
+    const lo = shownLo(), hi = shownHi();
+    const span = { all: hi - lo, "7d": 7 * T.DAY, "1d": T.DAY, "6h": 6 * T.HOUR, "1h": T.HOUR }[v];
+    if (span) setRange(Math.max(lo, hi - span), hi);
   };
 
   // timeline controls
-  for (const id of ["#tl-group", "#tl-metric", "#tl-layer", "#tl-noise"]) $(id).onchange = renderTimeline;
+  for (const id of ["#tl-group", "#tl-metric", "#tl-layer"]) $(id).onchange = renderTimeline;
   $("#tl-out").onclick = () => { const c = (S.from + S.to) / 2, h = S.to - S.from; setRange(c - h, c + h); };
-  $("#tl-reset").onclick = () => setRange(S.lo, S.hi);
+  $("#tl-reset").onclick = () => setRange(shownLo(), shownHi());
   let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { if (S.tab === "timeline" && TL.res) drawTimeline(); }, 150); });
 
   // critical events
   $("#cr-warn").onchange = renderCritical;
-  $("#cr-noise").onchange = renderCritical;
   $("#cr-map").onclick = onCriticalMapClick;
   $("#cr-tl").onclick = onCriticalTimelineClick;
 
@@ -1505,12 +1637,17 @@ function bindControls() {
   const evComps = () => fillSelect($("#ev-component"), compsOf($("#ev-host").value, $("#ev-layer").value));
   $("#ev-layer").onchange = () => { fillHosts($("#ev-host"), $("#ev-layer").value); evComps(); loadEvents(false); };
   $("#ev-host").onchange = () => { evComps(); loadEvents(false); };
-  for (const id of ["#ev-component", "#ev-sev", "#ev-order", "#ev-noise"]) $(id).onchange = () => loadEvents(false);
+  for (const id of ["#ev-component", "#ev-sev", "#ev-order"]) $(id).onchange = () => loadEvents(false);
   $("#ev-go").onclick = () => loadEvents(false);
   let typing;
   $("#ev-text").oninput = () => { clearTimeout(typing); typing = setTimeout(() => loadEvents(false), 500); };
   $("#ev-text").onkeydown = (e) => { if (e.key === "Enter") { clearTimeout(typing); loadEvents(false); } };
   $("#dr-close").onclick = () => $("#drawer").classList.remove("open");
+  // the log window starts below the header, whose height changes when it wraps on a narrow window
+  const head = $("header.top");
+  const setHeaderH = () => document.documentElement.style.setProperty("--header-h", `${head.offsetHeight}px`);
+  new ResizeObserver(setHeaderH).observe(head);
+  setHeaderH();
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("#drawer").classList.remove("open"); });
 
   // sql
