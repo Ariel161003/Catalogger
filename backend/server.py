@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog import (BY_ID, CATALOG, LAYERS, NOT_BIT, NOT_BIT_PM, SEVERITIES, BadParam, Where,  # noqa: E402
                      parse_int, parse_ts)
-from db import ROOT, Database, DbUnavailable  # noqa: E402
+from db import ROOT, Database, DbUnavailable, handover  # noqa: E402
 import config  # noqa: E402
 from netinfo import pick_dhcp_address  # noqa: E402
 import report  # noqa: E402
@@ -68,6 +68,20 @@ class Systems:
 
     def reopen(self, system: str):
         self.get(system).close(None)          # opens again on the next request
+
+    def watch(self):
+        """Lets go of a system's database while a load on another PC needs it (db/ingest/handover.py)."""
+        while True:
+            time.sleep(handover.WATCH_S)
+            with self.lock:
+                dbs = list(self.dbs.items())
+            for system, d in dbs:
+                try:
+                    if d.yield_to_load():
+                        print(f"{time.strftime('%H:%M:%S')} system {system}: closed here while another PC loads it",
+                              flush=True)
+                except Exception as e:  # noqa: BLE001 - keep watching
+                    print(f"{time.strftime('%H:%M:%S')} system {system}: {e}", flush=True)
 
 
 DBS = Systems()
@@ -859,7 +873,7 @@ def add_summaries(path: Path, tables: list[str]):
     import ingest        # db/ingest/ingest.py: opens the database for writing with the memory settings
     import incremental   # splits derived.sql into its statements
     stmts = incremental.derived_statements((ROOT / "db" / "derived.sql").read_text(encoding="utf-8"))
-    con = ingest.open_db(Path(path))
+    con = ingest.open_db(Path(path), wait=False)
     try:
         for kind, name, stmt in stmts:          # the views / macros the tables are built from
             if kind in ("VIEW", "MACRO"):
@@ -873,6 +887,7 @@ def add_summaries(path: Path, tables: list[str]):
         con.execute("CHECKPOINT")
     finally:
         con.close()
+        handover.release(path)
 
 
 def upgrade_database(path: Path, default_system: str):
@@ -898,12 +913,13 @@ def upgrade_database(path: Path, default_system: str):
           f"this takes a minute or two, once ...", flush=True)
     sys.path.insert(0, str(INGEST.parent))
     import ingest   # db/ingest/ingest.py
-    con = ingest.open_db(Path(path))
+    con = ingest.open_db(Path(path), wait=False)
     try:
         ingest.apply_sql(con, default_system)
         con.execute("CHECKPOINT")
     finally:
         con.close()
+        handover.release(path)
     print("Upgrade done.", flush=True)
 
 
@@ -925,6 +941,8 @@ def main(argv=None, launcher=False):
             upgrade_database(DBS.path(system), system)
         except Exception as e:  # noqa: BLE001      (e.g. a load is writing this system right now)
             print(f"  note: system {system} not checked now ({str(e).splitlines()[0][:120]})", flush=True)
+
+    threading.Thread(target=DBS.watch, daemon=True).start()
 
     NET = Network(net, a.host or net["host"], a.port or int(net["port"]))
     NET.start()

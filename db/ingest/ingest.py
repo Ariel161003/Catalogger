@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import time
@@ -34,6 +35,7 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parsers import EDGE_TZ, PARSERS, TABLE_OF, redact  # noqa: E402
+import handover  # noqa: E402
 import incremental  # noqa: E402
 
 # ------------------------------------------------------------------ sources
@@ -198,7 +200,8 @@ def run_task(task):
     out_dir = Path(task["staging"]) / table
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{task['id']}.parquet"
-    tmp_path = out_path.with_suffix(".tmp")
+    # own name per PC and process: two PCs may parse the same file at the same time
+    tmp_path = out_path.with_name(f"{task['id']}.{socket.gethostname()}-{os.getpid()}.tmp")
     ctx = {"source": task["source"], "host": task["host"], "component": task["component"],
            "file": task["file"], "switch_tz": task.get("switch_tz", "UTC")} | task.get("opts", {})
     zf, fh = _open_lines(task)
@@ -251,12 +254,17 @@ def _total_ram_bytes() -> int | None:
         return None
 
 
-def open_db(path: Path):
+def open_db(path: Path, wait: bool = True):
     """Writable connection with a memory cap: a rebuild of ~90M lines otherwise takes as much RAM as it can
     (87 GB seen), which can starve the PC. Above the cap DuckDB spills to a temp folder on this PC's disk
-    (never next to the database: that may be a network share)."""
-    import duckdb
-    con = duckdb.connect(str(path))
+    (never next to the database: that may be a network share).
+    Servers on other PCs are asked to let go of the database first (handover.py): call handover.release(path)
+    after closing it. wait=False: don't wait for another PC's load of this system."""
+    def say(text):
+        print(text, flush=True)
+        progress("build", 0, text[0].upper() + text[1:])
+
+    con = handover.connect(path, wait, say)
     share = float(_CFG.get("ingest", {}).get("memory_share", 0.5))
     ram = _total_ram_bytes()
     if ram:
@@ -1029,6 +1037,7 @@ def build(db_path: Path, staging: Path, root: Path, configs, manifest, only, sys
     for (t,) in con.execute("SELECT table_name FROM information_schema.tables WHERE table_type='BASE TABLE' ORDER BY 1").fetchall():
         print(f"  {t:20s} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]:>14,}")
     con.close()
+    handover.release(db_path)
 
 
 SYSTEM_TABLES = ["events", "http_access", "win_events", "host_clock", "switch_captures", "source_files",
@@ -1135,6 +1144,7 @@ def main():
                       pct=(100 * i / len(dbs) + 5 / len(dbs), 100 * i / len(dbs) + 55 / len(dbs)))
             con.execute("CHECKPOINT")
             con.close()
+            handover.release(db)
         progress("build", 100, "Done")
         return
     if not a.root:
@@ -1258,4 +1268,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except handover.Busy as e:
+        sys.exit(f"ERROR: {e}")

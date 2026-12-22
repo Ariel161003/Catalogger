@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -11,6 +12,9 @@ from pathlib import Path
 import duckdb
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "db" / "ingest"))
+import handover  # noqa: E402   (db/ingest/handover.py: sharing the database with servers on other PCs)
+
 DB_PATH = Path(os.environ.get("PANDA_DB", ROOT / "db" / "data" / "logs.duckdb"))
 
 
@@ -23,6 +27,7 @@ class Database:
         self.path = Path(path)
         self._con: duckdb.DuckDBPyConnection | None = None
         self._lock = threading.RLock()
+        self._running: set = set()               # cursors with a query running: cut off by close()
         self.unavailable_reason: str | None = None
         self.skew_pad = dt.timedelta(hours=12)
         self._tables: set[str] | None = None     # table names of the open (read-only) database
@@ -31,6 +36,7 @@ class Database:
     def open(self):
         with self._lock:
             if self._con is None:
+                self._check_loading()
                 # read-only, and no file/network access from SQL (the SQL tab can't read or write files)
                 self._con = duckdb.connect(str(self.path), read_only=True,
                                            config={"enable_external_access": False, "lock_configuration": True})
@@ -41,9 +47,30 @@ class Database:
                 self.skew_pad = dt.timedelta(seconds=pad + 120)
         return self
 
+    def _check_loading(self):
+        pc = handover.loading(self.path)
+        if pc:
+            raise DbUnavailable(f"System {self.path.parent.name} is being loaded by {pc}; try again in a few minutes.")
+
+    def yield_to_load(self) -> bool:
+        """Let go of the database if a load (on any PC) asks for it; the next request after it opens it again."""
+        if self._con is None or not handover.loading(self.path):
+            return False
+        self.close(self.unavailable_reason)
+        return True
+
     def close(self, reason: str | None = None):
         with self._lock:
             if self._con is not None:
+                # a query still running would keep the file open, and the load waiting for it
+                end = time.monotonic() + 15
+                while self._running and time.monotonic() < end:
+                    for cur in list(self._running):
+                        try:
+                            cur.interrupt()
+                        except duckdb.Error:
+                            pass
+                    time.sleep(0.05)
                 self._con.close()
                 self._con = None
             self._tables = None
@@ -60,7 +87,10 @@ class Database:
     # -- queries -----------------------------------------------------------
     def query(self, sql: str, args=(), limit: int | None = None) -> dict:
         t0 = time.perf_counter()
-        cur = self.cursor()
+        with self._lock:
+            cur = self.cursor()
+            con = self._con
+            self._running.add(cur)
         try:
             cur.execute(sql, list(args))
             cols = [d[0] for d in cur.description] if cur.description else []
@@ -72,7 +102,13 @@ class Database:
                 rows = cur.fetchmany(limit + 1)
                 truncated = len(rows) > limit
                 rows = rows[:limit]
+        except duckdb.Error:
+            self._check_loading()          # cut off because a load needs the database: say so
+            if self._con is not con:
+                raise DbUnavailable(self.unavailable_reason or "The database was just reloaded; try again.") from None
+            raise
         finally:
+            self._running.discard(cur)
             cur.close()
         return {"columns": cols, "types": types, "rows": [[jsonable(v) for v in r] for r in rows],
                 "truncated": truncated, "elapsed_ms": round((time.perf_counter() - t0) * 1000)}
