@@ -298,7 +298,6 @@ def api_critical(q):
                min(minute) AS first_seen, max(minute) AS last_seen
         FROM activity_minute {w.sql} GROUP BY ALL
         ORDER BY critical DESC, errors DESC, warnings DESC""", w.args)
-    _add_card_errors(db, system, start, end, nodes, shown, imp, sel)
 
     # every known host, and whether it logged anything in the window
     hosts = db.records("""
@@ -321,32 +320,6 @@ def api_critical(q):
 
     return {"from": fmt(start), "to": fmt(end), "minutes": minutes, "min_sev": min_sev,
             "nodes": nodes, "hosts": hosts, "silent": silent}
-
-
-def _add_card_errors(db, system, start, end, nodes, shown, imp, sel=important.NO_SEL):
-    """The interrogator card's "non fatal error: LR COMMUNICATION ERROR" lines are logged below ERROR level, so
-    activity_minute leaves them out, but the Edge timeline shows them (hardware markers): count them as
-    errors on the map too, so a component on the timeline has a chip."""
-    if "edge" not in shown or not db.has_table("marker_minute"):
-        return
-    rows = db.records("""
-        SELECT host, component, sum(n) AS n, min(minute) AS first_seen, max(minute) AS last_seen
-        FROM marker_minute WHERE system = ? AND subject = 'lr_comm' AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP))
-          AND minute <= ? GROUP BY ALL""", [system, start, end])
-    by = {(n["host"], n["component"]): n for n in nodes if n["layer"] == "edge"}
-    for r in rows:
-        if imp and not important.is_important(r["host"], r["component"], sel):
-            continue
-        n = by.get((r["host"], r["component"]))
-        if n is None:
-            n = by[(r["host"], r["component"])] = dict(layer="edge", host=r["host"], component=r["component"], critical=0,
-                                                       errors=0, warnings=0, first_seen=r["first_seen"], last_seen=r["last_seen"])
-            nodes.append(n)
-        else:
-            n["first_seen"], n["last_seen"] = min(n["first_seen"], r["first_seen"]), max(n["last_seen"], r["last_seen"])
-        n["errors"] += r["n"]
-        n["card_errors"] = r["n"]
-    nodes.sort(key=lambda n: (-n["critical"], -n["errors"], -n["warnings"]))
 
 
 def _crit_window(q, system):

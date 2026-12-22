@@ -559,7 +559,7 @@ function drawCritical() {
         const on = sel && sel.host === n.host && sel.component === n.component;
         const cls = n.critical ? "crit" : n.errors ? "err" : "warn";
         const icon = n.critical ? "‼" : n.errors ? "✖" : "▲";
-        return `<span class="chip ${cls} ${on ? "sel" : ""}" data-host="${esc(n.host)}" data-comp="${esc(n.component)}" title="${esc(n.component)}: ${fmtN(n.critical)} critical, ${fmtN(n.errors)} errors${n.card_errors ? ` (${fmtN(n.card_errors)} of them card LR communication errors)` : ""}${withWarn ? `, ${fmtN(n.warnings)} warnings` : ""} · last at ${esc(String(n.last_seen).slice(0, 16))}">${icon} <span class="cn">${esc(n.component)}</span><span class="cc">${fmtShort(total(n))}</span></span>`;
+        return `<span class="chip ${cls} ${on ? "sel" : ""}" data-host="${esc(n.host)}" data-comp="${esc(n.component)}" title="${esc(n.component)}: ${fmtN(n.critical)} critical, ${fmtN(n.errors)} errors${withWarn ? `, ${fmtN(n.warnings)} warnings` : ""} · last at ${esc(String(n.last_seen).slice(0, 16))}">${icon} <span class="cn">${esc(n.component)}</span><span class="cc">${fmtShort(total(n))}</span></span>`;
       }).join("") + hs.map((s) => {
         const on = sel && sel.host === s.host && sel.component === s.component;
         return `<span class="chip silent ${on ? "sel" : ""}" data-host="${esc(s.host)}" data-comp="${esc(s.component)}" data-silent="1" title="${esc(s.component)} logged regularly before this window but wrote nothing during it (last line ${esc(String(s.last_seen).slice(0, 16))})">◌ <span class="cn">${esc(s.component)}</span><span class="cc">silent</span></span>`;
@@ -724,7 +724,7 @@ function layerSection(lay, s, crit) {
   const svc = s.services.length ? `<table class="rp-mini click" data-svc="${lay}"><thead><tr><th>${lay === "edge" ? "Service" : lay === "network" ? "Switch" : "Component"}</th><th class="n">Critical</th><th class="n">Errors</th><th class="n">Share</th><th>First → last</th></tr></thead><tbody>` +
     s.services.map((x, i) => `<tr data-i="${i}" title="Show these lines"><td>${esc(lay === "network" ? x.host : x.component)}<div class="sub">${esc(lay === "network" ? x.component : x.host)}</div></td>
       <td class="n">${x.critical ? `<b style="color:var(--sev-critical)">${fmtN(x.critical)}</b>` : "0"}</td>
-      <td class="n">${fmtN(x.errors)}${x.card_errors ? `<div class="sub">${fmtN(x.card_errors)} card LR comm.</div>` : ""}</td>
+      <td class="n">${fmtN(x.errors)}</td>
       <td class="n">${tot ? Math.round((100 * (x.critical + x.errors)) / tot) : 0}%</td>
       <td class="nowrap">${esc(short(x.first))}${short(x.first) !== short(x.last) ? ` → ${esc(short(x.last))}` : ""}</td></tr>`).join("") + `</tbody></table>` : "";
   const msgs = s.messages.length ? `<details class="fold" ${lay === "edge" ? "open" : ""}><summary><b>Critical and error messages</b> <span class="sub">(${fmtN(s.message_kinds)} kinds${s.message_kinds > s.messages.length ? `, the ${s.messages.length} largest shown` : ""}; grouped by shape, numbers and IDs masked; click one for its lines)</span></summary>
@@ -839,7 +839,7 @@ function onReportClick(e) {
       return openEvents({ layer: lay, host: x.host, component: x.component, min_sev: x.sev, text: textFilterOf(x.example) }, S.from, S.to);
     }
     const x = sec.services[+mt.dataset.i];
-    return openEvents({ layer: lay, host: x.host, component: x.component, min_sev: x.card_errors ? "" : "ERROR", text: x.card_errors && !(x.errors - x.card_errors) ? "LR COMMUNICATION ERROR" : "" }, S.from, S.to);
+    return openEvents({ layer: lay, host: x.host, component: x.component, min_sev: "ERROR" }, S.from, S.to);
   }
   const tr = e.target.closest("table[data-ux] tr[data-i]");
   if (tr) {

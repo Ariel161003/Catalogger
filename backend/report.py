@@ -338,8 +338,7 @@ MAX_MESSAGES = 40   # message shapes listed per layer
 def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit, sel=important.NO_SEL) -> dict:
     """Per layer: CRITICAL / ERROR lines per service, and the message shapes behind them (top MAX_MESSAGES,
     critical first). The edge is limited to the important services by `extra_sql` (server.api_report).
-    The interrogator card's LR communication errors are logged below ERROR level but count as errors,
-    as on the Critical events map and timeline."""
+    The interrogator card's LR COMMUNICATION ERROR lines are DEBUG / INFO and are not counted (issue #4)."""
     keep = f"({extra_sql})" if extra_sql else "TRUE"
     lay_sql = f"layer IN ({', '.join(repr(l) for l in layers)})"
     rows = _rows(db, f"""
@@ -349,14 +348,6 @@ def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit, sel=i
           {f"AND {NOT_BIT_PM}" if ignore_bit else ""}""", [system, start, end]) if db.has_table("problem_minute") else []
     msgs = _merge_reports(rows)
     services = []
-    if "edge" in layers and db.has_table("marker_minute"):
-        card = _rows(db, f"""
-            SELECT 'edge' AS layer, host, component, 'ERROR' AS sev, sum(n) AS n, min(t0) AS first, max(t1) AS last,
-                   any_value(example) AS example
-            FROM marker_minute WHERE system = ? AND subject = 'lr_comm'
-              AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP)) AND minute <= ?
-            GROUP BY ALL""", [system, start, end])
-        msgs += [dict(c, card=True) for c in card if important.is_important(c["host"], c["component"], sel)]   # no tag column here
     by: dict = {}
     for m in msgs:
         x = by.get((m["layer"], m["host"], m["component"]))
@@ -365,8 +356,6 @@ def _layer_sections(db, system, start, end, layers, extra_sql, ignore_bit, sel=i
                                                                "critical": 0, "errors": 0, "first": m["first"], "last": m["last"]}
             services.append(x)
         x["critical" if m["sev"] == "CRITICAL" else "errors"] += m["n"]
-        if m.get("card"):
-            x["card_errors"] = m["n"]
         x["first"], x["last"] = min(x["first"], m["first"]), max(x["last"], m["last"])
     out = {}
     for lay in layers:

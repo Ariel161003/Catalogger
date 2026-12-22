@@ -97,13 +97,13 @@ Networking notes:
   - A map of the system in signal order: Edge → Network → Backend.
   - Covers the From – To range at the top of the page, the same range as the timeline: zoom the timeline to narrow it.
   - Each host shows the components that logged errors, or that went silent (logged regularly before the window, nothing during it). Hosts with no logs in the window are marked.
-  - Click a layer, host or component to filter the Edge timeline below it to that selection (✕ next to the timeline title clears it). The interrogator card's LR communication errors are logged below ERROR level but count as errors on the map, as on the timeline.
+  - Click a layer, host or component to filter the Edge timeline below it to that selection (✕ next to the timeline title clears it). The interrogator card's LR COMMUNICATION ERROR lines (DEBUG / INFO) are not counted as errors.
   - **Edge timeline** (below the map): the errors of the Ana / Int machines in the From – To range, in time order (warnings too with *Include warnings*). It follows the map's selection. The lines of the important services (the list above) come first, under ★ Important services, then the other edge services; each part in time order.
     - Repeats of one message on one component collapse into one line ("×N · until …"). The gap is 10 min for a day, longer for longer ranges, at most 2 h. A multi-line report (RabbitMQ crash report, C++ exception) is one line.
     - It follows the **pz-log-investigator** method (`pz-edge-ai/.claude/agents/pz-log-investigator.md`). Each line has a category badge (`backend/investigator.toml`: crash, hardware, network share, AMQP / RabbitMQ, BIT, Telegraf, fiber state, config debt, recovery, noise). Hard breaks are shown in bold.
     - It also shows:
       - process stops and restarts (↻, with exit code and stop reason), a **crash loop** (3+ crashes an hour) and a **cold start** (⏻, 5+ processes started within a minute: reboot or supervisor restart)
-      - AMQP availability DOWN / UP (⇅, max retries; the first DOWN of the day is flagged), Smart Recorder Start (several within 10 min = recorder restart loop), and laser-receiver errors with how often they recurred that day
+      - AMQP availability DOWN / UP (⇅, max retries; the first DOWN of the day is flagged) and Smart Recorder Start (several within 10 min = recorder restart loop)
     - Times are UTC, followed by the edge machines' local time (the zone the loader read their logs in).
     - **Click a line for a first root-cause analysis:** everything that happened *upstream* of that service from 15 min before to 5 min after, each with its distance in hops. The dependency graph is `backend/dependencies.toml`, taken from the pz configuration, edge + network only (so the switches and their reboots still show up as upstream causes); services the system doesn't run are skipped.
       - Messages already logged at a similar rate in the hour before are listed as *background* and never taken as the cause.
@@ -127,7 +127,7 @@ Networking notes:
   - Layout, top to bottom:
     1. the verdict and the state of each layer;
     2. **BIT** over the whole range, for Int, Ana and the edge as a whole (red when either is red): verdicts with errors, total time red, number of red stretches, the longest red stretch and the error codes. Red = a BIT verdict with errors, as on the timeline's BIT strip; a red stretch goes on over gaps of up to 3 min without a BIT result, and an OK verdict ends it;
-    3. **Edge** (always the ★ important services of `backend/important_services.toml`), **Switches** and **BE**, each with its number of critical and error messages, a table per service / switch, the critical and error messages grouped by shape (click one for its lines), and that layer's critical findings. A multi-line report (RabbitMQ crash report, exception dump: lines of one component with the same severity starting in the same second) counts once, as on the Critical events timeline. The interrogator card's LR communication errors count as errors;
+    3. **Edge** (always the ★ important services of `backend/important_services.toml`), **Switches** and **BE**, each with its number of critical and error messages, a table per service / switch, the critical and error messages grouped by shape (click one for its lines), and that layer's critical findings. A multi-line report (RabbitMQ crash report, exception dump: lines of one component with the same severity starting in the same second) counts once, as on the Critical events timeline. The interrogator card's LR COMMUNICATION ERROR lines (DEBUG / INFO) are not counted;
     4. **Warnings**: the warning findings, and the warnings no rule explains;
     5. "Worth knowing" and the known-harmless messages (only counted), closed.
   - **Copy as text** gives a plain-text version for a ticket or email.

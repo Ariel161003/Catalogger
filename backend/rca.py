@@ -370,15 +370,17 @@ def _ongoing(mins_in_window: int, mins_before: int, window_min: int) -> bool:
 def _marker_rows(db, system, start, end, where_extra="") -> list[dict]:
     if not db.has_table("marker_minute"):          # older database: added on the next server start
         return []
+    # lr_comm: the interrogator card's "LR COMMUNICATION ERROR" lines are DEBUG / INFO transients, not
+    # problems (issue #4); left out here because databases built before derived.sql dropped them still have them
     return [dict(r, t0=_ts(r["t0"]), t1=_ts(r["t1"])) for r in db.records(f"""
         SELECT * FROM marker_minute WHERE system = ? AND minute >= date_trunc('minute', CAST(? AS TIMESTAMP))
-          AND minute <= ? {where_extra} ORDER BY t0""", [system, start, end])]
+          AND minute <= ? AND subject <> 'lr_comm' {where_extra} ORDER BY t0""", [system, start, end])]
 
 
 def _markers(rows: list[dict], gap: dt.timedelta, day_firsts: dict | None = None) -> list[dict]:
     """Lines from marker_minute rows: per host, runs of AMQP availability changes ("DOWN ×a / UP ×b, max
     retries:N"; the first DOWN of the machine's local day flagged), "Smart Recorder Start" (2+ within 10 min =
-    recorder restart loop), and laser-receiver serial errors (with their recurrence count that day).
+    recorder restart loop).
     `day_firsts`: {(host, local day): first amqp_down time} for the flag (computed from the whole day)."""
     out = []
     groups = defaultdict(list)
@@ -419,10 +421,6 @@ def _markers(rows: list[dict], gap: dt.timedelta, day_firsts: dict | None = None
                                 sev="ERROR" if n >= 2 else "INFO",
                                 text=f"recorder restart loop: Smart Recorder Start ×{n}" if n >= 2
                                 else "Smart Recorder Start: the recorder (re)entered recording"))
-            else:   # lr_comm
-                n = sum(r["n"] for r in run)
-                out.append(dict(base, n=n, cat="hardware", sev="WARNING",
-                                text="laser receiver: LR COMMUNICATION ERROR" + (f" ×{n}" if n > 1 else "")))
     return out
 
 
@@ -596,7 +594,7 @@ def drill(db, system, layer, host, component, at: dt.datetime, *, kind="problem"
     if anchor is None or "network.switches" in nodes:
         lines += [x for x in _reboots(db, system, start, end, layers) if node_of("network", x["host"], "junos")]
     lines += _silences(db, system, start, end, at, node_of)
-    # AMQP availability / recorder starts / laser-receiver errors on the chain or the same machines;
+    # AMQP availability / recorder starts on the chain or the same machines;
     # background when the same marker was there in 3+ minutes of the hour before at a similar rate
     # one query for all of it: a day before (first DOWN of the day), the hour before (background), the
     # window, and the hour after the event (recovery)

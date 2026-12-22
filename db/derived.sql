@@ -68,13 +68,11 @@ CREATE OR REPLACE TABLE problem_minute AS SELECT * FROM problem_minute_src ORDER
 -- timeline lines with their own severity):
 --   amqp_down / amqp_up   supervisor "AMQP availability DOWN" / "UP [retries:N]" (broker reachability)
 --   recorder_start        "Smart Recorder Start": the recorder (re)entered recording; several within minutes = crash loop
---   lr_comm               peripherals "Got a non fatal error: LR COMMUNICATION ERROR": laser-receiver serial transient
 CREATE OR REPLACE VIEW marker_minute_src AS
 SELECT system, date_trunc('minute', t) AS minute, layer, host, component,
        CASE WHEN message LIKE 'AMQP availability DOWN%' THEN 'amqp_down'
             WHEN message LIKE 'AMQP availability UP%' THEN 'amqp_up'
-            WHEN message LIKE '%Smart Recorder Start%' THEN 'recorder_start'
-            WHEN message LIKE 'Got a non fatal error: LR COMMUNICATION ERROR%' THEN 'lr_comm' END AS subject,
+            WHEN message LIKE '%Smart Recorder Start%' THEN 'recorder_start' END AS subject,
        msg_template(split_part(message, chr(10), 1)) AS tpl,
        sum(coalesce(repeat_count, 1)) AS n, min(t) AS t0, max(t) AS t1,
        max(TRY_CAST(regexp_extract(message, 'retries:(\d+)', 1) AS INT)) AS retries,
